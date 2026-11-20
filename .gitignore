@@ -1,12 +1,9 @@
-# Virtual environment & PyCharm IDE
 .venv/
 venv/
 .idea/
 __pycache__/
 *.pyc
 .DS_Store
-
-# Large datasets & licensed SMPL body models (>100MB / restricted)
 data/
 models/
 *.pkl
