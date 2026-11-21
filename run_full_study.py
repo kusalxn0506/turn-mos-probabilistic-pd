@@ -675,7 +675,7 @@ def main():
         agg_by_rate[tag] = agg
 
         print("=" * 130)
-        print(f"TABLE 1B — 29-SUBJECT LOSO PROBABILISTIC CALIBRATION & ABSTENTION ({rate_label}, N={len(records)} Turns)")
+        print(f"TABLE 1B — {n_subjs}-SUBJECT LOSO PROBABILISTIC CALIBRATION & ABSTENTION ({rate_label}, N={len(records)} Turns)")
         print("=" * 130)
         print(
             f"{'Regime & Calibration':<31} | {'PICP 90/95':>12} | {'MPIW 90/95':>12} | {'CRPS':>7} | "
