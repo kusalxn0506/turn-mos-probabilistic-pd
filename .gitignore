@@ -9,3 +9,5 @@ models/
 *.pkl
 *.npz
 *.zip
+
+*.txt
