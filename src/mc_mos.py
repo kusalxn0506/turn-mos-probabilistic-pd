@@ -75,7 +75,7 @@ def propagate_mc_mos(
     floor_y: float,
     l_pend: float,
     n_samples: int = 500,
-    sigma_meas: float = 0.008,
+    sigma_meas: float = 0.0035,
     seed: int = 42,
 ) -> dict:
     """
@@ -103,7 +103,7 @@ def propagate_mc_mos(
     w_rest_sum = float(np.sum(w_rest_vec))
     rest_norm = float(np.sqrt(np.sum(w_rest_vec ** 2)))
     sigma_rest_pos = sigma_meas * rest_norm
-    sigma_rest_vel = 0.05 * rest_norm
+    sigma_rest_vel = 0.025 * rest_norm
 
     # Output buffers
     mos_ml_samples = np.zeros((T, n_samples), dtype=np.float64)

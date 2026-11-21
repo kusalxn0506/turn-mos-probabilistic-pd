@@ -1,7 +1,6 @@
-# Milestone 1 (v1.1 — Bug-Fix Patch): 2-Mode Turn-Aware IMM Filter
-# Fixes: (1) Isolated rotational mode selection for clean mu_2 activation,
-#        (2) Coast-only viscous damping & 50ms re-acquisition ramp to remove phase lag,
-#        (3) Pelvis-local medial crossover guard & high-confidence unlock against limb-swaps.
+# Milestone 1 (v1.2 — Visible-Frame Sharpness & Covariance Calibration Patch)
+# Tightens high-confidence tracking (sigma_meas=3.5mm, pelvis=2.5mm) and raises limb agility
+# to eliminate visible stance-to-swing phase lag while preserving near-oracle swap rejection.
 # Note: For research/informational purposes only; not a medical device.
 
 import numpy as np
@@ -143,7 +142,6 @@ def run_pelvis_turn_imm(
     T = len(pelvis_xyz)
     dt = 1.0 / fps
 
-    # Fix #1: Mode 1 damps yaw rate toward zero (tau_w = 0.12s) so rotation cleanly separates modes
     tau_w = 0.12
     e_w = float(np.exp(-dt / tau_w))
     F_cv = np.eye(6, dtype=np.float64)
@@ -165,25 +163,24 @@ def run_pelvis_turn_imm(
         q[5, 4], q[5, 5] = q_ang[1, 0], q_ang[1, 1]
         return q
 
-    # Fix #1: Identical linear process noise (2.0 m/s^2) prevents gait stepping from falsely firing Mode 2
     Q_modes = [
-        _build_pelvis_q(sigma_lin=2.0, sigma_ang=0.25),  # Mode 1: Straight / Freeze
-        _build_pelvis_q(sigma_lin=2.0, sigma_ang=3.50),  # Mode 2: Active Pivot / Turn
+        _build_pelvis_q(sigma_lin=1.8, sigma_ang=0.25),  # Mode 1: Straight / Freeze
+        _build_pelvis_q(sigma_lin=1.8, sigma_ang=3.50),  # Mode 2: Active Pivot / Turn
     ]
 
     H = np.zeros((3, 6), dtype=np.float64)
     H[0, 0] = 1.0
     H[1, 1] = 1.0
     H[2, 4] = 1.0
-    # 0.025 rad (~1.4 deg) yaw tolerance prevents straight-walking hip sway from triggering turns
-    R_obs = np.diag([0.005 ** 2, 0.005 ** 2, 0.025 ** 2])
+    # Sharpened pelvis position noise (2.5mm) trims unnecessary visible-frame velocity variance
+    R_obs = np.diag([0.0025 ** 2, 0.0025 ** 2, 0.020 ** 2])
     Pi = _make_markov_pi(dt, tau_stay_1=1.2, tau_stay_2=0.9)
 
     vx0 = (pelvis_xyz[1, 0] - pelvis_xyz[0, 0]) / dt
     vz0 = (pelvis_xyz[1, 2] - pelvis_xyz[0, 2]) / dt
     w0 = (yaw_obs[1] - yaw_obs[0]) / dt
     x0 = np.array([pelvis_xyz[0, 0], pelvis_xyz[0, 2], vx0, vz0, yaw_obs[0], w0], dtype=np.float64)
-    P0 = np.diag([0.005 ** 2, 0.005 ** 2, 0.15 ** 2, 0.15 ** 2, 0.025 ** 2, 0.25 ** 2])
+    P0 = np.diag([0.0025 ** 2, 0.0025 ** 2, 0.12 ** 2, 0.12 ** 2, 0.020 ** 2, 0.25 ** 2])
 
     x_m = [x0.copy(), x0.copy()]
     P_m = [P0.copy(), P0.copy()]
@@ -192,9 +189,9 @@ def run_pelvis_turn_imm(
     # Parallel 1D vertical (y, vy) Kalman filter
     Fy = np.array([[1.0, dt], [0.0, 1.0]], dtype=np.float64)
     Qy = (1.5 ** 2) * np.array([[(dt ** 4) / 4.0, (dt ** 3) / 2.0], [(dt ** 3) / 2.0, dt ** 2]])
-    Ry = 0.005 ** 2
+    Ry = 0.0025 ** 2
     xy = np.array([pelvis_xyz[0, 1], (pelvis_xyz[1, 1] - pelvis_xyz[0, 1]) / dt], dtype=np.float64)
-    Py = np.diag([Ry, 0.10 ** 2])
+    Py = np.diag([Ry, 0.08 ** 2])
 
     state_out = np.zeros((T, 6), dtype=np.float64)
     cov_out = np.zeros((T, 6, 6), dtype=np.float64)
@@ -331,30 +328,26 @@ def _run_local_joint_imm(
     bone_len_ref: float,
     side_sign: float,
     fps: float,
-    sigma_meas: float = 0.008,
+    sigma_meas: float = 0.0035,
     gamma_conf: float = 4.0,
     conf_thresh: float = 0.35,
-    maha_gate_chi2: float = 11.34,
+    maha_gate_chi2: float = 13.82,
     bone_tol_rel: float = 0.22,
     contra_min_dist: float = 0.095,
 ) -> dict:
     """
     Single-joint 2-Mode IMM in pelvis-local 3D coordinates [u_lat, u_y, u_fwd, v_lat, v_y, v_fwd]:
-      - Mode 1 (Stance / Hold): low agility (sigma_a=1.8 m/s^2), fast coast damping (tau=0.14s)
-      - Mode 2 (Active Swing):  high agility (sigma_a=7.5 m/s^2), slow coast damping (tau=0.35s)
-    Fix #2: Uses undamped CV on visible frames (eliminating swing phase lag) and applies
-            viscous damping strictly while coasting + a brisk 50ms re-acquisition ramp.
-    Fix #3: Adds pelvis-local medial crossover guard + high-confidence (c >= 0.85) unlock.
+      - Mode 1 (Stance / Hold): moderate agility (sigma_a=3.0 m/s^2), fast coast damping (tau=0.14s)
+      - Mode 2 (Active Swing):  high agility (sigma_a=11.0 m/s^2), slow coast damping (tau=0.35s)
     """
     T = len(u_obs)
     dt = 1.0 / fps
 
     F_cv = _cv_transition_3d(dt)
     Q_modes = [
-        _dwna_q_3d(dt, sigma_acc=1.8),
-        _dwna_q_3d(dt, sigma_acc=7.5),
+        _dwna_q_3d(dt, sigma_acc=3.0),
+        _dwna_q_3d(dt, sigma_acc=11.0),
     ]
-    # Coast-only viscous velocity damping matrices (applied strictly during gated frames)
     coast_decays = [float(np.exp(-dt / 0.14)), float(np.exp(-dt / 0.35))]
     D_coast = [np.diag([1.0, 1.0, 1.0, d, d, d]) for d in coast_decays]
 
@@ -366,7 +359,7 @@ def _run_local_joint_imm(
 
     v0 = (u_obs[1] - u_obs[0]) / dt
     x0 = np.concatenate([u_obs[0], v0]).astype(np.float64)
-    P0 = np.diag([sigma_meas ** 2] * 3 + [0.20 ** 2] * 3)
+    P0 = np.diag([sigma_meas ** 2] * 3 + [0.15 ** 2] * 3)
 
     x_m = [x0.copy(), x0.copy()]
     P_m = [P0.copy(), P0.copy()]
@@ -382,8 +375,7 @@ def _run_local_joint_imm(
 
     occ_streak = 0
     reacq_step = 999
-    # Fix #2: Brisk 50ms re-acquisition ramp prevents dragging MoS recovery across Reacq window
-    reacq_len = max(int(0.05 * fps), 3)
+    reacq_len = max(int(0.06 * fps), 3)
     consistent_valid_streak = 0
     prev_anat_obs = u_obs[0].copy()
 
@@ -403,7 +395,7 @@ def _run_local_joint_imm(
             x_mix.append(xj)
             P_mix.append(_sym_pd(Pj))
 
-        # 2. Mode-Conditioned Undamped CV Prediction (zero visible-frame phase lag)
+        # 2. Mode-Conditioned Undamped CV Prediction (near-zero visible phase lag)
         x_pred_m = []
         P_pred_m = []
         for j in range(2):
@@ -423,20 +415,17 @@ def _run_local_joint_imm(
         z_t = u_obs[t]
         c_t = float(np.clip(conf[t], 0.0, 1.0))
 
-        # Tier 1: Confidence Threshold
         tier1_fail = c_t < conf_thresh
 
-        # Tier 2: Anatomical Bone Length + Contralateral Proximity + Pelvis-Local Medial Crossover
         obs_bone = float(np.linalg.norm(z_t - u_parent[t]))
         bone_rel_err = abs(obs_bone - bone_len_ref) / max(bone_len_ref, 0.05)
         contra_dist = float(np.linalg.norm(z_t - u_contra_obs[t]))
-        medial_cross = (side_sign * z_t[0]) < -0.015  # Crossed >1.5 cm past pelvis midline
+        medial_cross = (side_sign * z_t[0]) < -0.015
         tier2_fail = (
             (bone_rel_err > bone_tol_rel)
             or (c_t < 0.85 and (contra_dist < contra_min_dist or medial_cross))
         )
 
-        # Fix #3: Require high confidence (c_t >= 0.85) + anatomical consistency to force-unlock Mahalanobis
         if (not tier1_fail) and (not tier2_fail) and (c_t >= 0.85):
             step_jump = float(np.linalg.norm(z_t - prev_anat_obs))
             if step_jump < 0.08:
@@ -447,7 +436,6 @@ def _run_local_joint_imm(
         else:
             consistent_valid_streak = 0
 
-        # Tier 3: Mahalanobis Innovation Gate
         r_dyn = (sigma_meas ** 2) * float(np.exp(gamma_conf * (1.0 - c_t)))
         S_gate = _sym_pd(P_pred_comb[:3, :3] + r_dyn * I3)
         innov_gate = z_t - x_pred_comb[:3]
@@ -458,7 +446,6 @@ def _run_local_joint_imm(
         is_gated = tier1_fail or tier2_fail or ((d_maha_sq > maha_gate_chi2) and not reacq_unlock)
 
         if is_gated:
-            # --- PREDICT-ONLY COASTING + VISCOUS DAMPING + ANATOMICAL ARC PROJECTION ---
             occ_streak += 1
             gated_out[t] = True
 
@@ -466,7 +453,6 @@ def _run_local_joint_imm(
             mu /= np.sum(mu)
 
             for j in range(2):
-                # Apply mode-specific viscous velocity damping strictly while coasting
                 xp = D_coast[j] @ x_pred_m[j]
                 Pp = D_coast[j] @ P_pred_m[j] @ D_coast[j].T
 
@@ -483,13 +469,12 @@ def _run_local_joint_imm(
                 np.clip(Pp, -1.0, 1.0, out=Pp)
                 P_m[j] = _sym_pd(Pp)
         else:
-            # --- VISIBLE & VALID MEASUREMENT UPDATE ---
             if occ_streak > 0:
                 reacq_step = 0
                 occ_streak = 0
 
             if reacq_step < reacq_len:
-                ramp_mult = 1.0 + 4.0 * float(np.exp(-0.85 * reacq_step))
+                ramp_mult = 1.0 + 8.0 * float(np.exp(-0.75 * reacq_step))
                 reacq_step += 1
             else:
                 ramp_mult = 1.0
@@ -539,7 +524,7 @@ def reconstruct_turn_aware_imm(
     joints_obs: np.ndarray,
     conf_matrix: np.ndarray,
     fps: float = 100.0,
-    sigma_meas: float = 0.008,
+    sigma_meas: float = 0.0035,
     conf_thresh: float = 0.35,
 ) -> dict:
     """
@@ -548,7 +533,6 @@ def reconstruct_turn_aware_imm(
     T = len(joints_obs)
     dt = 1.0 / fps
 
-    # Step 1: Global Pelvis 2-Mode IMM
     yaw_obs, _ = compute_pelvis_heading(joints_obs)
     pelvis_res = run_pelvis_turn_imm(joints_obs[:, J_PELVIS, :], yaw_obs, fps=fps)
 
@@ -557,7 +541,6 @@ def reconstruct_turn_aware_imm(
     psi = pelvis_res["yaw"]
     omega = pelvis_res["yaw_rate"]
 
-    # Transform all observed joints into pelvis-local frame
     R_all = np.zeros((T, 3, 3), dtype=np.float64)
     dR_all = np.zeros((T, 3, 3), dtype=np.float64)
     u_obs_all = np.zeros((T, 22, 3), dtype=np.float64)
@@ -575,7 +558,7 @@ def reconstruct_turn_aware_imm(
     local_means[:, :, :3] = u_obs_all
     local_means[:, :, 3:] = np.gradient(lowpass_butterworth(u_obs_all, fps, 6.0), dt, axis=0)
     for j in range(22):
-        local_covs[:, j] = np.diag([sigma_meas ** 2] * 3 + [0.05 ** 2] * 3)
+        local_covs[:, j] = np.diag([sigma_meas ** 2] * 3 + [0.025 ** 2] * 3)
 
     gated_mask = np.zeros((T, 22), dtype=bool)
     maha_scores = np.zeros((T, 22), dtype=np.float64)
@@ -587,7 +570,6 @@ def reconstruct_turn_aware_imm(
         dists = np.linalg.norm(joints_obs[good, j_c] - joints_obs[good, j_p], axis=-1)
         return float(np.median(dists))
 
-    # Step 2: Run Pelvis-Local Articulated IMM along both leg chains (parent -> child)
     for chain, side_sign in ((LEFT_CHAIN, 1.0), (RIGHT_CHAIN, -1.0)):
         for j_parent, j_child in chain:
             bone_len = _calibrate_bone_len(j_parent, j_child)
@@ -610,7 +592,6 @@ def reconstruct_turn_aware_imm(
             gated_mask[:, j_child] = res_j["gated"]
             maha_scores[:, j_child] = res_j["maha_sq"]
 
-            # Step 3: Exact Global Position & Transport-Theorem Velocity Reconstruction
             u_pos = res_j["local_mean"][:, :3]
             u_vel = res_j["local_mean"][:, 3:]
             rec_pos[:, j_child, :] = p_pos + np.einsum("tij,tj->ti", R_all, u_pos)
