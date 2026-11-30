@@ -233,6 +233,7 @@ def _process_elc_walk(task: tuple) -> list[dict]:
 
     # Full-walk upright torso & horizontal speed profiles to exclude TUG chair transitions
     torso_h_full = joints_full[:, J_HEAD, 1] - joints_full[:, J_PELVIS, 1]
+    pelvis_h_full = joints_full[:, J_PELVIS, 1] - walk_floor_y
     com_full = lowpass_butterworth(np.einsum("j,tjk->tk", DE_LEVA_JOINT_WEIGHTS, joints_full), fps_native, 6.0)
     speed_full = np.linalg.norm(np.gradient(com_full[:, [0, 2]], 1.0 / fps_native, axis=0), axis=-1)
 
@@ -262,9 +263,10 @@ def _process_elc_walk(task: tuple) -> list[dict]:
         # Physical upright ambulatory turn gates (excludes TUG chair sit-to-stand bends)
         ev0, ev1 = pk - half_occ, pk + half_occ + reacq_len
         min_torso_h = float(np.percentile(torso_h_full[s0:s1], 5))
+        min_pelvis_h = float(np.percentile(pelvis_h_full[s0:s1], 5))
         mean_eval_spd = float(np.mean(speed_full[ev0:ev1]))
 
-        if span_deg >= 75.0 and min_torso_h >= 0.48 and mean_eval_spd >= 0.12:
+        if span_deg >= 75.0 and min_torso_h >= 0.35 and min_pelvis_h >= 0.65 and mean_eval_spd >= 0.10:
             selected_peaks.append((pk, span_deg))
 
         lo_sup = max(0, pk - suppress_rad)
@@ -678,7 +680,7 @@ def main():
 
     # --- STEP 2: Deduplicated Upright Ambulatory Cross-Site Validation on E-LC ---
     print(f"[Step 2/2] Running Deduplicated Upright Ambulatory Cross-Site Validation on E-LC (M={MC_SAMPLES}, {n_workers} workers)...")
-    with open("data/E-LC_canonical.pkl", "rb") as f:
+    with open("data/E-LC.pkl", "rb") as f:
         elc_data = pickle.load(f)
 
     elc_tasks = []
