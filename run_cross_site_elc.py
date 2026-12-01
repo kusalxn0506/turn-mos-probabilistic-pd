@@ -882,7 +882,7 @@ def main():
 
     ax1.set_xticks(x)
     ax1.set_xticklabels(groups, fontsize=8.4)
-    ax1.set_ylabel("Turning MoS_ML MAE (cm)")
+    ax1.set_ylabel(r"Turning $\mathrm{MoS}_{\mathrm{ML}}$ MAE (cm)")
     ax1.set_title("Two-Continent Cross-Site Generalization (Limb-Swap)")
     ax1.set_ylim(0, max(sp_vals + cv_vals + im_vals) + 1.8)
     ax1.grid(True, axis="y", alpha=0.25)
@@ -908,8 +908,8 @@ def main():
         ax2.plot(xs, ys, color=col, marker=mk, lw=1.9, ms=5.5, label=f"{lbl} (ECE={s['ece']:.3f})")
 
     ax2.set_title(f"Zero-Shot Cross-Site Reliability on E-LC (N={len(records)} Turns)")
-    ax2.set_xlabel("Predicted Instability Probability P(MoS_ML < 0)")
-    ax2.set_ylabel("Empirical Frequency (True MoS_ML < 0)")
+    ax2.set_xlabel(r"Predicted Instability Probability $P(\mathrm{MoS}_{\mathrm{ML}} < 0)$")
+    ax2.set_ylabel(r"Empirical Frequency (True $\mathrm{MoS}_{\mathrm{ML}} < 0$)")
     ax2.set_xlim(-0.02, 1.02)
     ax2.set_ylim(-0.02, 1.02)
     ax2.grid(True, alpha=0.25)
@@ -918,7 +918,7 @@ def main():
     Path("outputs").mkdir(exist_ok=True)
     fig_d = Path("outputs/cross_site_elc_validation.png")
     plt.tight_layout()
-    plt.savefig(fig_d, dpi=220)
+    plt.savefig(fig_d, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
     json_d = Path("outputs/cross_site_elc_summary.json")

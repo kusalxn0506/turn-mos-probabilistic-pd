@@ -350,53 +350,67 @@ def main():
         flagged = (plot_rec["conf"]["lo90"] < 0.0) & (plot_rec["conf"]["hi90"] > 0.0)
 
         fig, (ax1, ax2, ax3) = plt.subplots(
-            3, 1, figsize=(10.5, 8.2), sharex=True, gridspec_kw={"height_ratios": [0.9, 1.6, 1.0]}
+            3, 1, figsize=(10.5, 8.4), sharex=True, gridspec_kw={"height_ratios": [0.9, 1.6, 1.0]}
         )
 
         ax1.plot(t_sec, np.rad2deg(tr["bio"]["yaw"] - tr["bio"]["yaw"][0]), color="black", lw=1.9, label="Pelvis Heading (deg)")
-        ax1.axvspan(occ_fr[0] / fps, occ_fr[-1] / fps, color="#d62728", alpha=0.16, label="0.50s Limb-Swap Occlusion")
-        ax1.axvspan(reacq_fr[0] / fps, reacq_fr[-1] / fps, color="#ff7f0e", alpha=0.14, label="0.20s Re-Acquisition")
+        ax1.axvspan(occ_fr[0] / fps, occ_fr[-1] / fps, color="#d62728", alpha=0.16, label="0.50 s Limb-Swap Occlusion")
+        ax1.axvspan(reacq_fr[0] / fps, reacq_fr[-1] / fps, color="#ff7f0e", alpha=0.14, label="0.20 s Re-Acquisition")
         ax1.set_ylabel("Turn Angle (deg)")
         ax1.set_title(
-            f"Milestone 2.1: Sharpened Probabilistic Stability — Subject {tr['subj_id']} ({tr['walk_id']}, {tr['label']})"
+            f"Adaptive Conformal Probabilistic Stability — Subject {tr['subj_id']} ({tr['walk_id']}, {tr['label']})",
+            fontsize=11.5,
         )
         ax1.grid(True, alpha=0.25)
         ax1_r = ax1.twinx()
-        ax1_r.fill_between(t_sec, 0.0, plot_rec["imm"]["pelvis"]["turn_prob"], color="#9467bd", alpha=0.18, label="IMM Turn Prob μ₂")
-        ax1_r.set_ylabel("Turn Prob μ₂", color="#6a3d9a")
+        ax1_r.fill_between(
+            t_sec, 0.0, plot_rec["imm"]["pelvis"]["turn_prob"],
+            color="#9467bd", alpha=0.18, label=r"IMM Turn Prob $\mu_2$"
+        )
+        ax1_r.set_ylabel(r"Turn Prob $\mu_2$", color="#6a3d9a")
         ax1_r.set_ylim(0.0, 1.05)
         h1, l1 = ax1.get_legend_handles_labels()
         h2, l2 = ax1_r.get_legend_handles_labels()
-        ax1.legend(h1 + h2, l1 + l2, loc="upper left", fontsize=8.0)
+        ax1.legend(h1 + h2, l1 + l2, loc="upper left", fontsize=8.2, framealpha=0.92)
 
-        ax2.axhline(0.0, color="#d62728", ls="--", lw=1.2, label="Lateral Stability Boundary (MoS_ML = 0)")
+        ax2.axhline(0.0, color="#d62728", ls="--", lw=1.2, label=r"Stability Boundary ($\mathrm{MoS}_{\mathrm{ML}} = 0$)")
         ax2.fill_between(t_sec, lo95, hi95, color="#2ca02c", alpha=0.16, label="95% Conformal MC Interval")
         ax2.fill_between(t_sec, lo90, hi90, color="#2ca02c", alpha=0.28, label="90% Conformal MC Interval")
-        ax2.plot(t_sec, m_ref, color="black", lw=2.0, label="Ground-Truth Soft-BoS MoS_ML")
+        ax2.plot(t_sec, m_ref, color="black", lw=2.0, label=r"Ground-Truth Soft-BoS $\mathrm{MoS}_{\mathrm{ML}}$")
         ax2.plot(t_sec, m_med, color="#1b7837", lw=1.7, ls="-", label="Turn-IMM MC Median")
         ax2.axvspan(occ_fr[0] / fps, occ_fr[-1] / fps, color="#d62728", alpha=0.14)
         ax2.axvspan(reacq_fr[0] / fps, reacq_fr[-1] / fps, color="#ff7f0e", alpha=0.12)
-        ax2.set_ylabel("Medio-Lateral MoS (cm)")
+        ax2.set_ylabel(r"Mediolateral $\mathrm{MoS}_{\mathrm{ML}}$ (cm)")
         ax2.grid(True, alpha=0.25)
-        ax2.legend(loc="best", fontsize=8.0, ncol=2)
+        ax2.legend(loc="lower left", fontsize=8.2, ncol=2, framealpha=0.92)
 
         ax3.fill_between(
             t_sec, 0.0, 1.0, where=flagged, color="#ffbf00", alpha=0.28, label="Flagged Uncertain (90% CI straddles 0)"
         )
-        ax3.plot(t_sec, (plot_rec["mos_ml_ref"] < 0.0).astype(float), color="black", ls=":", lw=1.4, label="True Unstable State (MoS_ML < 0)")
-        ax3.plot(t_sec, p_u, color="#6a3d9a", lw=2.0, label="Predicted Risk P(MoS_ML < 0 | z₁:ₜ)")
+        ax3.plot(
+            t_sec, (plot_rec["mos_ml_ref"] < 0.0).astype(float),
+            color="black", ls=":", lw=1.4, label=r"True Unstable ($\mathrm{MoS}_{\mathrm{ML}} < 0$)"
+        )
+        ax3.plot(
+            t_sec, p_u, color="#6a3d9a", lw=2.0,
+            label=r"Predicted Risk $P(\mathrm{MoS}_{\mathrm{ML}} < 0 \mid \mathbf{z}_{1:t})$"
+        )
         ax3.axvspan(occ_fr[0] / fps, occ_fr[-1] / fps, color="#d62728", alpha=0.12)
-        ax3.set_ylabel("P(MoS_ML < 0)")
+        ax3.set_ylabel(r"$P(\mathrm{MoS}_{\mathrm{ML}} < 0)$")
         ax3.set_xlabel("Time (s)")
         ax3.set_ylim(-0.05, 1.08)
         ax3.grid(True, alpha=0.25)
-        ax3.legend(loc="best", fontsize=8.0, ncol=2)
+        ax3.legend(
+            loc="upper center", bbox_to_anchor=(0.5, -0.26),
+            fontsize=8.3, ncol=3, frameon=True, framealpha=0.95
+        )
 
         Path("outputs").mkdir(exist_ok=True)
         out_path = Path("outputs/mc_probabilistic_mos.png")
         plt.tight_layout()
-        plt.savefig(out_path, dpi=220)
-        print(f"\nSaved Milestone 2.1 Probabilistic Figure -> {out_path}")
+        plt.savefig(out_path, dpi=300, bbox_inches="tight")
+        print(f"\nSaved Publication Probabilistic Figure -> {out_path}")
+
 
 
 if __name__ == "__main__":
