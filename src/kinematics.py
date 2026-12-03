@@ -1,6 +1,7 @@
-# Updated biomechanics & kinematics engine (v2.1 — Reviewer-Hardened)
-# Note: This is for informational purposes only. For medical advice or diagnosis,
-# consult a professional. AI responses may include mistakes.
+# Biomechanics & Kinematics Engine (v3.0 — Classical Hof Outer-Lateral MoS_ML & Causal Support)
+# Pure-NumPy SMPL forward kinematics, exact de Leva (1996) segmental CoM, smooth soft-BoS
+# foot-contact mixture, and yaw-invariant Hof (2005/2008) mediolateral Margin of Stability.
+# Note: For academic research/informational purposes only; not a medical device.
 
 import pickle
 import warnings
@@ -21,10 +22,9 @@ J_L_SHOULDER, J_R_SHOULDER = 16, 17
 J_L_ELBOW, J_R_ELBOW = 18, 19
 J_L_WRIST, J_R_WRIST = 20, 21
 
-# True de Leva (1996) anatomical segment CoM table:
+# Exact de Leva (1996) anatomical segment CoM table:
 # (proximal_joint, distal_joint, proximal_to_distal_com_ratio, mass_fraction)
-# Note: Combined Forearm + Hand CoM ratio is ~0.682 along the elbow->wrist vector
-# since SMPL-22 terminates at the wrist and hand mass extends distally past it.
+# Combined Forearm + Hand CoM ratio is ~0.682 along elbow->wrist since SMPL-22 ends at wrist.
 DE_LEVA_SEGMENTS = [
     (J_HEAD, J_NECK, 0.500, 0.0694),          # Head & Neck
     (J_PELVIS, J_NECK, 0.540, 0.4346),        # Trunk (Pelvis -> C7/Neck)
@@ -103,7 +103,7 @@ def rodrigues_batch(rvecs: np.ndarray) -> np.ndarray:
     k_mat = np.stack([
         zeros, -ax_z, ax_y,
         ax_z, zeros, -ax_x,
-        -ax_y, ax_x, zeros
+        -ax_y, ax_x, zeros,
     ], axis=-1).reshape(rvecs.shape[:-1] + (3, 3))
 
     eye = np.broadcast_to(np.eye(3), k_mat.shape)
@@ -140,7 +140,7 @@ def smpl_forward_kinematics(
 
 
 def lowpass_butterworth(signal: np.ndarray, fps: float, cutoff_hz: float = 6.0) -> np.ndarray:
-    """Zero-lag 4th-order Butterworth low-pass filter."""
+    """Zero-lag 4th-order Butterworth low-pass filter (strictly for offline ground truth)."""
     if len(signal) < 18 or fps <= 2.0 * cutoff_hz:
         return signal.copy()
     nyq = 0.5 * fps
@@ -149,7 +149,11 @@ def lowpass_butterworth(signal: np.ndarray, fps: float, cutoff_hz: float = 6.0) 
 
 
 def compute_pelvis_heading(joints: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Unwrapped pelvis yaw angle (rad) and unit forward vector in horizontal (x, z) plane."""
+    """
+    Causal unwrapped pelvis yaw angle (rad) and unit forward vector in horizontal (x, z) plane.
+    Convention (+Y up): hip_vec = L_HIP - R_HIP points Left (+lat); fwd = [-hip_z, hip_x]
+    points forward [sin(yaw), cos(yaw)]. Positive yaw rate = Left turn.
+    """
     hip_vec_x = joints[:, J_L_HIP, 0] - joints[:, J_R_HIP, 0]
     hip_vec_z = joints[:, J_L_HIP, 2] - joints[:, J_R_HIP, 2]
 
@@ -165,10 +169,11 @@ def estimate_foot_contact_probs(
     joints: np.ndarray,
     fps: float,
     joints_vel: np.ndarray | None = None,
-    floor_y: float | None = None,
-) -> tuple[np.ndarray, np.ndarray, float]:
+    floor_y: float | np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, float | np.ndarray]:
     """
-    Smooth stance-contact probabilities p_L, p_R in [0, 1] using physical toe-plane floor_y.
+    Smooth stance-contact probabilities p_L, p_R in (0, 1) using physical toe-plane floor_y.
+    Accepts either scalar floor_y or causal time-varying array floor_y[t].
     Uses direct estimator velocities when provided so causal filters remain 100% leak-free.
     """
     dt = 1.0 / fps
@@ -188,8 +193,14 @@ def estimate_foot_contact_probs(
         l_spd = np.linalg.norm(np.gradient(lowpass_butterworth(l_xz, fps, 8.0), dt, axis=0), axis=-1)
         r_spd = np.linalg.norm(np.gradient(lowpass_butterworth(r_xz, fps, 8.0), dt, axis=0), axis=-1)
 
-    p_l = (1.0 / (1.0 + np.exp((l_clear - 0.035) / 0.012))) * (1.0 / (1.0 + np.exp((l_spd - 0.38) / 0.10)))
-    p_r = (1.0 / (1.0 + np.exp((r_clear - 0.035) / 0.012))) * (1.0 / (1.0 + np.exp((r_spd - 0.38) / 0.10)))
+    p_l = (
+        1.0 / (1.0 + np.exp(np.clip((l_clear - 0.035) / 0.012, -40.0, 40.0)))
+        * (1.0 / (1.0 + np.exp(np.clip((l_spd - 0.38) / 0.10, -40.0, 40.0))))
+    )
+    p_r = (
+        1.0 / (1.0 + np.exp(np.clip((r_clear - 0.035) / 0.012, -40.0, 40.0)))
+        * (1.0 / (1.0 + np.exp(np.clip((r_spd - 0.38) / 0.10, -40.0, 40.0))))
+    )
     return np.clip(p_l, 1e-3, 1.0 - 1e-3), np.clip(p_r, 1e-3, 1.0 - 1e-3), floor_y
 
 
@@ -205,7 +216,6 @@ def build_foot_polygon_xz(
         u = vec / raw_len
         eff_toe = toe_xz
     else:
-        # Fallback orientation prevents degenerate zero-area hulls (QhullError) under severe corruption
         u = np.array([0.0, 1.0], dtype=np.float64)
         eff_toe = ankle_xz + 0.08 * u
 
@@ -250,16 +260,75 @@ def signed_distance_to_convex_polygon(points_xz: np.ndarray, poly_pts: np.ndarra
     return np.where(inside, dist, -dist)
 
 
+def compute_hof_mos_ml(
+    joints: np.ndarray,
+    bio: dict,
+    mode: str = "outer_lateral",
+) -> np.ndarray:
+    """
+    Yaw-invariant Hof (2005/2008) Mediolateral Margin of Stability (MoS_ML) in the
+    rotating pelvis frame, weighted smoothly across bilateral/unilateral stance modes.
+
+    Modes:
+      - "outer_lateral" (default, Classical Hof 2005/2008):
+          Double stance (w_LR): min(u_LR_max - x_lat, x_lat - u_LR_min)
+          Left single stance (w_L):  u_L_max - x_lat   (outer left border only)
+          Right single stance (w_R): x_lat - u_R_min   (outer right border only)
+          Positive = XCoM safely medial to the lateral stance border;
+          Negative = XCoM exceeds the outer lateral edge (true lateral instability).
+      - "two_sided" (legacy two-sided single-foot clearance):
+          Evaluates min(max - x_lat, x_lat - min) on both unilateral and bilateral footprints.
+    """
+    xcom_xz = bio["xcom_xz"]
+    w_modes = bio["mode_weights"]
+    heading_xz = bio["heading_xz"] if "heading_xz" in bio else compute_pelvis_heading(joints)[1]
+
+    T = len(joints)
+    mos_ml = np.zeros(T, dtype=np.float64)
+
+    for t in range(T):
+        fwd = heading_xz[t]
+        lat = np.array([fwd[1], -fwd[0]], dtype=np.float64)  # Left-pointing lateral unit axis (+lat = Left)
+        x_lat = float(np.dot(xcom_xz[t], lat))
+
+        proj_l = build_foot_polygon_xz(joints[t, J_L_ANKLE, [0, 2]], joints[t, J_L_FOOT, [0, 2]]) @ lat
+        proj_r = build_foot_polygon_xz(joints[t, J_R_ANKLE, [0, 2]], joints[t, J_R_FOOT, [0, 2]]) @ lat
+
+        l_max, l_min = float(np.max(proj_l)), float(np.min(proj_l))
+        r_max, r_min = float(np.max(proj_r)), float(np.min(proj_r))
+        lr_max = max(l_max, r_max)
+        lr_min = min(l_min, r_min)
+
+        ml_lr = min(lr_max - x_lat, x_lat - lr_min)
+        if mode == "outer_lateral":
+            ml_l = l_max - x_lat
+            ml_r = x_lat - r_min
+        elif mode == "two_sided":
+            ml_l = min(l_max - x_lat, x_lat - l_min)
+            ml_r = min(r_max - x_lat, x_lat - r_min)
+        else:
+            raise ValueError(f"Unknown MoS_ML mode: {mode}")
+
+        w = w_modes[t]
+        mos_ml[t] = w[0] * ml_lr + w[1] * ml_l + w[2] * ml_r
+
+    return mos_ml
+
+
 def compute_biomechanics(
     joints: np.ndarray,
     fps: float = 100.0,
     joints_vel: np.ndarray | None = None,
-    floor_y_ref: float | None = None,
+    floor_y_ref: float | np.ndarray | None = None,
+    l_pend_ref: float | np.ndarray | None = None,
+    heading_xz_ref: np.ndarray | None = None,
     smooth_com_cutoff: float | None = 6.0,
+    compute_convex_mos: bool = True,
+    mos_ml_mode: str = "outer_lateral",
 ) -> dict:
     """
-    Master biomechanics pipeline using true de Leva segment CoMs, optional causal state-estimator
-    velocities, and soft-contact support mixture.
+    Master biomechanics pipeline using true de Leva segment CoMs, optional strictly causal
+    state-estimator velocities/floor_y/l_pend/heading, and soft-contact support mixture.
     """
     dt = 1.0 / fps
 
@@ -274,63 +343,47 @@ def compute_biomechanics(
     p_l, p_r, floor_y = estimate_foot_contact_probs(
         joints, fps, joints_vel=joints_vel, floor_y=floor_y_ref
     )
-    l_pend = float(np.clip(np.mean(com[:, 1] - floor_y), 0.70, 1.15))
-    omega0 = float(np.sqrt(9.81 / l_pend))
+
+    if l_pend_ref is not None:
+        l_pend = np.clip(l_pend_ref, 0.70, 1.15)
+        omega0 = np.sqrt(9.81 / l_pend)
+    else:
+        l_pend = float(np.clip(np.mean(com[:, 1] - floor_y), 0.70, 1.15))
+        omega0 = float(np.sqrt(9.81 / l_pend))
 
     com_xz = com[:, [0, 2]]
     com_vel_xz = com_vel[:, [0, 2]]
-    xcom_xz = com_xz + com_vel_xz / omega0
+    if np.ndim(omega0) == 1:
+        xcom_xz = com_xz + com_vel_xz / omega0[:, None]
+    else:
+        xcom_xz = com_xz + com_vel_xz / omega0
 
-    yaw, heading_xz = compute_pelvis_heading(joints)
-    yaw_smooth = lowpass_butterworth(yaw, fps, 2.5)
-    yaw_rate = np.gradient(yaw_smooth, dt)
+    yaw, heading_raw = compute_pelvis_heading(joints)
+    heading_xz = heading_xz_ref if heading_xz_ref is not None else heading_raw
 
-    # Smooth probabilistic support mixture (eliminates hard 0.45 step-cutoff spikes)
+    # Only compute offline smoothed yaw_rate when building ground truth (joints_vel is None)
+    if joints_vel is None:
+        yaw_smooth = lowpass_butterworth(yaw, fps, 2.5)
+        yaw_rate = np.gradient(yaw_smooth, dt)
+    else:
+        yaw_smooth = yaw
+        yaw_rate = np.zeros_like(yaw)
+
     w_lr = p_l * p_r
     w_l = p_l * (1.0 - p_r)
     w_r = (1.0 - p_l) * p_r
     w_sum = np.maximum(w_lr + w_l + w_r, 1e-8)
     w_lr, w_l, w_r = w_lr / w_sum, w_l / w_sum, w_r / w_sum
+    mode_weights = np.stack([w_lr, w_l, w_r], axis=-1)
 
-    n_frames = len(joints)
-    mos_soft = np.zeros(n_frames, dtype=np.float64)
-    mos_ap = np.zeros(n_frames, dtype=np.float64)
-    mos_ml = np.zeros(n_frames, dtype=np.float64)
-
-    for t in range(n_frames):
-        l_ank = joints[t, J_L_ANKLE, [0, 2]]
-        l_toe = joints[t, J_L_FOOT, [0, 2]]
-        r_ank = joints[t, J_R_ANKLE, [0, 2]]
-        r_toe = joints[t, J_R_FOOT, [0, 2]]
-
-        poly_l = build_foot_polygon_xz(l_ank, l_toe)
-        poly_r = build_foot_polygon_xz(r_ank, r_toe)
-        poly_lr = np.vstack([poly_l, poly_r])
-
-        pt = xcom_xz[t : t + 1]
-        d_lr = float(signed_distance_to_convex_polygon(pt, poly_lr)[0])
-        d_l = float(signed_distance_to_convex_polygon(pt, poly_l)[0])
-        d_r = float(signed_distance_to_convex_polygon(pt, poly_r)[0])
-
-        mos_soft[t] = w_lr[t] * d_lr + w_l[t] * d_l + w_r[t] * d_r
-
-        fwd = heading_xz[t]
-        lat = np.array([fwd[1], -fwd[0]], dtype=np.float64)
-        bos_center = w_lr[t] * 0.5 * (l_ank + r_ank) + w_l[t] * l_ank + w_r[t] * r_ank
-        rel_xcom = xcom_xz[t] - bos_center
-        mos_ap[t] = float(np.dot(rel_xcom, fwd))
-        mos_ml[t] = float(np.dot(rel_xcom, lat))
-
-    return {
+    out = {
         "com": com,
         "com_vel": com_vel,
         "xcom_xz": xcom_xz,
-        "mos": mos_soft,
-        "mos_ap_rel": mos_ap,
-        "mos_ml_rel": mos_ml,
+        "heading_xz": heading_xz,
         "p_left": p_l,
         "p_right": p_r,
-        "mode_weights": np.stack([w_lr, w_l, w_r], axis=-1),
+        "mode_weights": mode_weights,
         "yaw": yaw,
         "yaw_smooth": yaw_smooth,
         "yaw_rate": yaw_rate,
@@ -338,3 +391,40 @@ def compute_biomechanics(
         "l_pend": l_pend,
         "floor_y": floor_y,
     }
+    out["mos_ml"] = compute_hof_mos_ml(joints, out, mode=mos_ml_mode)
+
+    if compute_convex_mos:
+        n_frames = len(joints)
+        mos_soft = np.zeros(n_frames, dtype=np.float64)
+        mos_ap = np.zeros(n_frames, dtype=np.float64)
+        mos_ml_rel = np.zeros(n_frames, dtype=np.float64)
+
+        for t in range(n_frames):
+            l_ank = joints[t, J_L_ANKLE, [0, 2]]
+            l_toe = joints[t, J_L_FOOT, [0, 2]]
+            r_ank = joints[t, J_R_ANKLE, [0, 2]]
+            r_toe = joints[t, J_R_FOOT, [0, 2]]
+
+            poly_l = build_foot_polygon_xz(l_ank, l_toe)
+            poly_r = build_foot_polygon_xz(r_ank, r_toe)
+            poly_lr = np.vstack([poly_l, poly_r])
+
+            pt = xcom_xz[t : t + 1]
+            d_lr = float(signed_distance_to_convex_polygon(pt, poly_lr)[0])
+            d_l = float(signed_distance_to_convex_polygon(pt, poly_l)[0])
+            d_r = float(signed_distance_to_convex_polygon(pt, poly_r)[0])
+
+            mos_soft[t] = w_lr[t] * d_lr + w_l[t] * d_l + w_r[t] * d_r
+
+            fwd = heading_xz[t]
+            lat = np.array([fwd[1], -fwd[0]], dtype=np.float64)
+            bos_center = w_lr[t] * 0.5 * (l_ank + r_ank) + w_l[t] * l_ank + w_r[t] * r_ank
+            rel_xcom = xcom_xz[t] - bos_center
+            mos_ap[t] = float(np.dot(rel_xcom, fwd))
+            mos_ml_rel[t] = float(np.dot(rel_xcom, lat))
+
+        out["mos"] = mos_soft
+        out["mos_ap_rel"] = mos_ap
+        out["mos_ml_rel"] = mos_ml_rel
+
+    return out
