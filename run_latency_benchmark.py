@@ -1,6 +1,6 @@
-# Milestone 3.3: Single-Core Causal CPU Latency & Throughput Benchmark
-# Measures exact per-frame latency (ms/frame) and real-time throughput (Hz)
-# for CV-Kalman, Turn-IMM, MC-MoS (M=100, 250, 500), and Conformal Gating.
+# Milestone 3.3 (v2.0): Single-Core True Frame-by-Frame Streaming Latency & Causality Verification
+# Verifies bit-exact causality invariance (0.0 future leakage) and measures exact single-frame
+# online streaming latency (TurnIMMOnlineTracker.step + propagate_mc_mos_frame + conformal gate).
 
 import os
 
@@ -20,34 +20,69 @@ from pathlib import Path
 import numpy as np
 
 from src.kinematics import (
-    J_L_FOOT,
-    J_R_FOOT,
     compute_pelvis_heading,
     load_smpl_skeleton,
     lowpass_butterworth,
     smpl_forward_kinematics,
 )
-from src.imm_filter import reconstruct_turn_aware_imm
-from src.mc_mos import causal_disturbed_mask, propagate_mc_mos
-from run_48hr_gate import (
+from src.imm_filter import (
+    LEG_JOINTS,
+    TurnIMMOnlineTracker,
+    reconstruct_turn_aware_imm,
+    reconstruct_world_cv_kalman_causal,
+)
+from src.mc_mos import propagate_mc_mos, propagate_mc_mos_frame
+from src.corruption import (
     LEFT_LEG_JOINTS,
     RIGHT_LEG_JOINTS,
     inject_limb_swap_and_lag,
-    reconstruct_cv_kalman,
 )
-from run_cross_site_elc import _compute_fast_bio
 
 warnings.filterwarnings("ignore")
 
-ALL_LEG_JOINTS = LEFT_LEG_JOINTS + RIGHT_LEG_JOINTS
 SIGMA_MEAS_CLEAN = 0.0035
 SIGMA_FLOOR = 0.003
 N_TRIALS_BENCH = 20
 N_WARMUP = 2
 
 
+def verify_bit_exact_causality(obs: np.ndarray, conf: np.ndarray, fps: float) -> dict:
+    """Assert bit-exact zero future leakage across Turn-IMM, MC-MoS, and Gated World CV-Kalman."""
+    t_cut = len(obs) // 2
+    obs_pert = obs.copy()
+    obs_pert[t_cut + 1 :] += 99.0
+    conf_pert = conf.copy()
+    conf_pert[t_cut + 1 :] = 0.05
+
+    a = reconstruct_turn_aware_imm(obs, conf, fps=fps, sigma_meas=SIGMA_MEAS_CLEAN)
+    b = reconstruct_turn_aware_imm(obs_pert, conf_pert, fps=fps, sigma_meas=SIGMA_MEAS_CLEAN)
+    imm_diff = max(
+        float(np.max(np.abs(a[k][: t_cut + 1] - b[k][: t_cut + 1])))
+        for k in ("rec_pos", "rec_vel", "local_covs", "floor_y_causal", "l_pend_causal")
+    )
+
+    mca = propagate_mc_mos(a, n_samples=200, seed=42)
+    mcb = propagate_mc_mos(b, n_samples=200, seed=42)
+    mc_diff = max(
+        float(np.max(np.abs(mca[k][: t_cut + 1] - mcb[k][: t_cut + 1])))
+        for k in ("median", "std", "p_unstable")
+    )
+
+    cva = reconstruct_world_cv_kalman_causal(obs, conf, fps=fps, sigma_meas=SIGMA_MEAS_CLEAN, use_tier2_gate=True, coast_tau=0.14)
+    cvb = reconstruct_world_cv_kalman_causal(obs_pert, conf_pert, fps=fps, sigma_meas=SIGMA_MEAS_CLEAN, use_tier2_gate=True, coast_tau=0.14)
+    cv_diff = max(
+        float(np.max(np.abs(cva[k][: t_cut + 1] - cvb[k][: t_cut + 1])))
+        for k in ("rec_pos", "rec_vel", "floor_y_causal", "l_pend_causal")
+    )
+
+    assert imm_diff == 0.0 and mc_diff == 0.0 and cv_diff == 0.0, (
+        f"Causality leak detected: imm={imm_diff}, mc={mc_diff}, cv={cv_diff}"
+    )
+    return {"imm_max_diff": imm_diff, "mc_max_diff": mc_diff, "cv_max_diff": cv_diff, "verified": True}
+
+
 def load_benchmark_clips(n_clips: int = N_TRIALS_BENCH + N_WARMUP) -> list[dict]:
-    """Loads real 120 Hz turning clips from native E-LC.pkl for timing."""
+    """Loads real 120 Hz turning clips from native E-LC.pkl for streaming timing."""
     j_rest, parents = load_smpl_skeleton("models/smpl/SMPL_NEUTRAL.pkl")
     with open("data/E-LC.pkl", "rb") as f:
         d = pickle.load(f)
@@ -68,7 +103,6 @@ def load_benchmark_clips(n_clips: int = N_TRIALS_BENCH + N_WARMUP) -> list[dict]
             continue
 
         j_full = smpl_forward_kinematics(pose, trans, j_rest, parents)
-        floor_y = float(np.percentile(np.minimum(j_full[:, J_L_FOOT, 1], j_full[:, J_R_FOOT, 1]), 5))
         yaw_full, _ = compute_pelvis_heading(j_full)
         yr = np.gradient(lowpass_butterworth(yaw_full, fps, 2.5), 1.0 / fps)
         ar = np.abs(yr).copy()
@@ -77,7 +111,6 @@ def load_benchmark_clips(n_clips: int = N_TRIALS_BENCH + N_WARMUP) -> list[dict]
         pk = int(np.argmax(ar))
 
         j_120 = j_full[pk - wh : pk + wh]
-        bio_120 = _compute_fast_bio(j_120, fps, floor_y_ref=floor_y)
         half_occ = int(round(0.25 * fps))
         occ_joints = LEFT_LEG_JOINTS if yr[pk] < 0 else RIGHT_LEG_JOINTS
         occ_120 = np.arange(wh - half_occ, wh + half_occ)
@@ -87,16 +120,7 @@ def load_benchmark_clips(n_clips: int = N_TRIALS_BENCH + N_WARMUP) -> list[dict]
         )
         seed += 1
 
-        clips.append(
-            {
-                "id": f"{s_id}/{w_id}",
-                "obs_120": obs_120,
-                "conf_120": conf_120,
-                "floor_y": floor_y,
-                "l_pend": bio_120["l_pend"],
-                "fps_native": fps,
-            }
-        )
+        clips.append({"id": f"{s_id}/{w_id}", "obs_120": obs_120, "conf_120": conf_120, "fps_native": fps})
     return clips
 
 
@@ -119,44 +143,52 @@ def benchmark_rate(clips: list[dict], stride: int, mults: tuple[float, float, fl
         fps = clip["fps_native"] / float(stride)
         j_obs = clip["obs_120"][::stride]
         c_obs = clip["conf_120"][::stride]
-        valid = c_obs >= 0.35
         n_fr = len(j_obs)
         tail = max(int(round(0.20 * fps)), 3)
 
-        # 1. CV-Kalman baseline
+        # 1. Strictly Causal World CV-Kalman baseline
         t0 = time.perf_counter()
-        _ = reconstruct_cv_kalman(j_obs, valid, ALL_LEG_JOINTS, fps, sigma_meas=SIGMA_MEAS_CLEAN)
+        _ = reconstruct_world_cv_kalman_causal(j_obs, c_obs, fps=fps, sigma_meas=SIGMA_MEAS_CLEAN)
         dt_cv = (time.perf_counter() - t0) * 1000.0 / n_fr
 
-        # 2. Turn-IMM causal state estimation
+        # 2. True Frame-by-Frame Streaming Turn-IMM (TurnIMMOnlineTracker.step)
+        tracker = TurnIMMOnlineTracker(fps=fps, sigma_meas=SIGMA_MEAS_CLEAN)
+        frame_outs = []
         t0 = time.perf_counter()
-        imm_out = reconstruct_turn_aware_imm(j_obs, c_obs, fps=fps, sigma_meas=SIGMA_MEAS_CLEAN)
+        for t in range(n_fr):
+            frame_outs.append(tracker.step(j_obs[t], c_obs[t]))
         dt_imm = (time.perf_counter() - t0) * 1000.0 / n_fr
 
-        # 3. MC-MoS propagation across M in {100, 250, 500}
+        # 3. True Frame-by-Frame Streaming MC-MoS (M in {100, 250, 500})
         dt_mc = {}
-        mc_last = None
+        mc_last_list = []
         for m_val in (100, 250, 500):
+            rng = np.random.default_rng(9000 + idx * 10 + m_val)
+            outs_m = []
             t0 = time.perf_counter()
-            mc_out = propagate_mc_mos(
-                imm_out,
-                floor_y=clip["floor_y"],
-                l_pend=clip["l_pend"],
-                n_samples=m_val,
-                sigma_meas=SIGMA_MEAS_CLEAN,
-                seed=9000 + idx * 10 + m_val,
-            )
+            for t in range(n_fr):
+                outs_m.append(propagate_mc_mos_frame(frame_outs[t], n_samples=m_val, rng=rng))
             dt_mc[m_val] = (time.perf_counter() - t0) * 1000.0 / n_fr
-            mc_last = mc_out
+            mc_last_list = outs_m
 
-        # 4. Causal disturbed mask + split-conformal bounds + safety gate
+        # 4. True Frame-by-Frame Streaming Causal Disturbed Counter + Conformal Gate
+        countdown = 0
         t0 = time.perf_counter()
-        dm = causal_disturbed_mask(imm_out["gated_mask"], tail_frames=tail)
-        k90 = np.where(dm, q90_d, q90_c)
-        k95 = np.where(dm, q95_d, q95_c)
-        std = np.maximum(mc_last["std"], SIGMA_FLOOR)
-        lo90, hi90 = mc_last["median"] - k90 * std, mc_last["median"] + k90 * std
-        _ = (mc_last["median"] - k95 * std, mc_last["median"] + k95 * std, (lo90 < 0.0) & (hi90 > 0.0))
+        for t in range(n_fr):
+            if np.any(frame_outs[t]["gated"][LEG_JOINTS]):
+                countdown = tail
+                dm_t = True
+            elif countdown > 0:
+                dm_t = True
+                countdown -= 1
+            else:
+                dm_t = False
+            k90 = q90_d if dm_t else q90_c
+            k95 = q95_d if dm_t else q95_c
+            sd = max(mc_last_list[t]["std"], SIGMA_FLOOR)
+            med = mc_last_list[t]["median"]
+            lo90, hi90 = med - k90 * sd, med + k90 * sd
+            _ = (med - k95 * sd, med + k95 * sd, (lo90 < 0.0) and (hi90 > 0.0))
         dt_conf = (time.perf_counter() - t0) * 1000.0 / n_fr
 
         if idx < N_WARMUP:
@@ -190,8 +222,11 @@ def main():
     print(f"Loading {N_TRIALS_BENCH + N_WARMUP} real E-LC turning clips ({N_WARMUP} warmup + {N_TRIALS_BENCH} timed)...")
     clips = load_benchmark_clips()
 
-    res_120 = benchmark_rate(clips, stride=1, mults=(1.121, 1.447, 2.388, 3.176))
-    res_30 = benchmark_rate(clips, stride=4, mults=(1.013, 1.227, 1.958, 2.554))
+    causality = verify_bit_exact_causality(clips[0]["obs_120"], clips[0]["conf_120"], clips[0]["fps_native"])
+    print(f"[PASS] Bit-exact causality invariance verified: {causality}")
+
+    res_120 = benchmark_rate(clips, stride=1, mults=(1.12, 1.45, 2.39, 3.18))
+    res_30 = benchmark_rate(clips, stride=4, mults=(1.01, 1.23, 1.96, 2.55))
 
     out = {
         "hardware": {
@@ -202,16 +237,17 @@ def main():
             "numpy": np.__version__,
             "threads": 1,
         },
+        "causality_audit": causality,
         "120hz": res_120,
         "30hz": res_30,
     }
 
     for tag, res, budget in (("120 Hz MoCap", res_120, 1000.0 / 120.0), ("30.0 Hz Clinical Video", res_30, 1000.0 / 30.0)):
-        print("\n" + "=" * 92)
-        print(f"SINGLE-CORE CPU LATENCY — {tag} (Budget: {budget:.2f} ms/frame | {res['total_frames']} frames)")
-        print("=" * 92)
+        print("\n" + "=" * 94)
+        print(f"SINGLE-CORE TRUE STREAMING LATENCY — {tag} (Budget: {budget:.2f} ms/fr | {res['total_frames']} frames)")
+        print("=" * 94)
         print(f"{'Stage / Pipeline':<24} | {'Mean (ms/fr)':>13} | {'Median':>10} | {'P95':>10} | {'Throughput':>12} | {'RT Headroom':>11}")
-        print("-" * 92)
+        print("-" * 94)
         for k in ("cv_kalman", "turn_imm", "mc_100", "mc_250", "mc_500", "conformal_gate", "end_to_end_100", "end_to_end_250", "end_to_end_500"):
             s = res["stages"][k]
             rt = budget / s["mean_ms_per_frame"]
@@ -219,13 +255,13 @@ def main():
                 f"{k:<24} | {s['mean_ms_per_frame']:10.3f} ms | {s['median_ms_per_frame']:7.3f} ms | "
                 f"{s['p95_ms_per_frame']:7.3f} ms | {s['throughput_hz']:9.1f} Hz | {rt:9.1f}x RT"
             )
-        print("=" * 92)
+        print("=" * 94)
 
     Path("outputs").mkdir(exist_ok=True)
     out_path = Path("outputs/latency_summary.json")
     with open(out_path, "w") as f:
         json.dump(out, f, indent=2)
-    print(f"\nSaved latency summary -> {out_path}")
+    print(f"\nSaved streaming latency summary -> {out_path}")
 
 
 if __name__ == "__main__":
