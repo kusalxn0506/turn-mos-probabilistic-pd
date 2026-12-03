@@ -1,62 +1,90 @@
 # From Occluded Joints to Uncertain Stability
-### Turn-Aware Probabilistic Biomechanical Assessment of Parkinsonian Turning
+### Strictly Causal Turn-Aware Probabilistic Biomechanical Assessment of Parkinsonian Turning
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
-[![NumPy / SciPy](https://img.shields.io/badge/Core-Pure%20NumPy%20%2F%20SciPy-013243.svg)](https://numpy.org/)
-[![Dataset: CARE-PD](https://img.shields.io/badge/Benchmark-CARE--PD%20(KUL--DT--T)-brightgreen.svg)](https://huggingface.co/datasets/vida-adl/CARE-PD)
-[![Status: Milestone 1 Complete](https://img.shields.io/badge/Milestone%201-2--Mode%20Turn--IMM%20Validated-success.svg)](#validated-milestone-1-results)
+[![Core: Pure NumPy / SciPy](https://img.shields.io/badge/Core-Pure%20NumPy%20%2F%20SciPy-013243.svg)](https://numpy.org/)
+[![Benchmark: CARE-PD Two-Continent](https://img.shields.io/badge/CARE--PD-1%2C154%20Turns%20%7C%2084%20Subjects-brightgreen.svg)](https://huggingface.co/datasets/vida-adl/CARE-PD)
+[![Causality: Verified 0.0 Leak](https://img.shields.io/badge/Causality-Bit--Exact%200.0%20Leak-success.svg)](#single-core-streaming-latency--causality)
+[![Throughput: 953 Hz @ 1 Core](https://img.shields.io/badge/1--Core%20CPU-953%20Hz%20(31.8x%20RT)-blueviolet.svg)](#single-core-streaming-latency--causality)
 
-> **Core Scientific Question:** *Can we trust AI-derived dynamic stability metrics ($\text{XCoM}$ and Margin of Stability) during Parkinsonian turning when monocular self-occlusion corrupts lower-limb observations?*
+> **Core Scientific Question:** *Can we trust markerless dynamic lateral stability metrics ($\text{XCoM}$ and Hof's outer-lateral Margin of Stability, $\text{MoS}_{ML}$) during Parkinsonian turning when monocular self-occlusion induces limb-swaps, and can calibrated probabilistic intervals protect clinical inference?*
 
-Standard pose-estimation benchmarks judge tracking quality by spatial joint error (**MPJPE**). However, dynamic balance indicators scale directly with **Center of Mass velocity** ($\text{XCoM} = \text{CoM} + \dot{\text{CoM}}/\omega_0$). Our experiments on **593 clinical Parkinsonian turning trials** from the CARE-PD `KUL-DT-T` cohort reveal the **MPJPE Paradox**: visually plausible reconstructed skeletons can harbor severe velocity lag and re-acquisition spikes under realistic contralateral limb-swaps, falsely flipping patients across the Medio-Lateral stability boundary ($\text{MoS}_{ML} = 0$) on over **55%** of re-acquisition frames.
+Standard 3D pose benchmarks judge accuracy by spatial joint error (**MPJPE**). Dynamic balance indicators, however, scale directly with **Center of Mass velocity** ($\text{XCoM}_t = \mathbf{c}_t + \dot{\mathbf{c}}_t/\omega_0$). Across **1,154 Parkinsonian turning bouts and 84 unique participants from two continents** (`KUL-DT-T`, Belgium and `E-LC`, USA via CARE-PD), we demonstrate that deceptive mid-pivot contralateral limb-swaps inject $22\text{–}48\text{ cm/s}$ CoM velocity spikes into deterministic baselines—collapsing subject-level turning stability rankings ($\rho = 0.25\text{–}0.32$) and **erasing genuine mixed-effects clinical findings** on *both* continents (`KUL-DT-T` Freezer vs. Non-Freezer LMM $p = 0.112$; `E-LC` OFF vs. ON Levodopa LMM $p = 0.076$).
 
-This repository implements a lightweight, CPU-native **Decoupled 2-Mode Turn-Aware Interacting Multiple Model (IMM) Filter** coupled with a **Vectorized Monte Carlo Soft-BoS Stability Engine** designed to preserve turning kinematics under occlusion and output calibrated stability uncertainty intervals.
-
----
-
-## Visual Proof (Milestone 1 — Subject P008, `KUL-DT-T`)
-
-![2-Mode Turn-Aware IMM Benchmark Comparison](outputs/imm_gate_comparison.png)
-
-*During a 0.50 s mid-pivot contralateral limb-swap occlusion (red shading), both Offline Cubic Spline (blue) and Causal CV-Kalman (orange) are hijacked across $\text{MoS}_{ML} = 0$ into false-positive stability before suffering severe re-acquisition spikes (orange shading). The proposed **2-Mode Turn-Aware IMM** (green) detects the turn continuously via $\mu_2$ (top panel), rejects deceptive swapped observations via Three-Tier Mahalanobis/Anatomical gating, and tracks ground-truth lateral stability cleanly through recovery.*
+This repository implements a **100% strictly causal, frame-by-frame streaming** **Two-Stage Turn-Aware Interacting Multiple Model (`TurnIMMOnlineTracker`)** coupled with a **Vectorized $M=500$ Monte Carlo Soft-BoS Stability Engine** and **Regime-Conditional Split Conformal Abstention**, running end-to-end at **`1.049 ms/frame` (`953.1 Hz`, `31.8×` real-time headroom at 30 Hz)** on a single ARM64 CPU core.
 
 ---
 
-## Validated Milestone 1 Results
+## Visual Proof — Strictly Causal Conformal Hof Outer-Lateral $\text{MoS}_{ML}$
 
-Evaluated on a subject-stratified benchmark of **24 turning trials across 24 unique subjects** from `KUL-DT-T` (`100 Hz`), using identical 3-joint far-side leg occlusion (`0.50 s` at smoothed peak yaw rate + `0.20 s` re-acquisition window) and matched measurement noise ($\sigma_{\text{meas}} = 0.008\text{ m}$):
+![Strictly Causal Conformal Hof Outer-Lateral MoS](outputs/mc_probabilistic_mos.png)
 
-| Method | Type | Occluded MPJPE | CoM Vel RMSE *(Occ / Reacq)* | $\text{MoS}_{ML}$ MAE | $\text{MoS}_{ML}$ Flip% *(Occ / Reacq)* |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Cubic Spline *(Clean Mask — Oracle)* | Offline | `34.4 mm` | `2.0 / 0.3 cm/s` | `0.78 cm` | `8.8% / 0.8%` |
-| Cubic Spline *(Limb-Swap / Lag)* | Offline | `187.4 mm` | `31.4 / 45.7 cm/s` | `4.39 cm` | `30.8% / 10.6%` |
-| CV-Kalman *(Clean Mask)* | Causal | `183.7 mm` | `7.1 / 4.3 cm/s` | `3.65 cm` | `28.2% / 30.2%` |
-| CV-Kalman *(Limb-Swap / Lag)* | Causal | `180.9 mm` | `7.6 / 19.0 cm/s` | `5.24 cm` | `28.4% / 55.6%` |
-| **Turn-IMM (Ours — Clean Mask)** | **Causal** | **`114.5 mm`** | **`4.3 / 2.2 cm/s`** | **`2.90 cm`** | **`24.0% / 32.9%`** |
-| **Turn-IMM (Ours — Limb-Swap / Lag)** | **Causal** | **`128.2 mm`** | **`5.1 / 3.4 cm/s`** | **`3.08 cm`** | **`23.8% / 33.1%`** |
-
-### Key Highlights (Limb-Swap/Lag vs. Causal CV-Kalman)
-* **−29.1%** Occluded-Joint MPJPE (`180.9 mm` $\to$ `128.2 mm`)
-* **−82.1%** Re-acquisition CoM Velocity RMSE (`19.0 cm/s` $\to$ `3.4 cm/s`)
-* **−41.2%** Medio-Lateral Margin of Stability MAE (`5.24 cm` $\to$ `3.08 cm`)
-* **−22.5 pts** Re-acquisition clinical boundary flip rate (`55.6%` $\to$ `33.1%`), nearly matching Clean-Mask oracle performance (`3.08 cm` vs. `2.90 cm` MAE)
+*During normal visible walking, Hof's outer-lateral $\text{MoS}_{ML}$ remains comfortably positive with tight 90%/95% conformal bands and zero false flags. Across the 0.50 s mid-pivot limb-swap occlusion (red shading), Causal CV-Kalman (dotted orange) plunges 20+ cm off ground truth, whereas strictly causal **Turn-IMM** (green) preserves the trajectory, expands uncertainty cleanly, and triggers the amber zero-straddling abstention gate only across the true outer-lateral boundary entry/exit transitions.*
 
 ---
 
-## System Architecture
+## Validated Two-Continent Results (1,154 Turns | 84 Unique Subjects | 100% Strictly Causal)
 
-1. **Biomechanics & Pure-NumPy SMPL Engine (`src/kinematics.py`)**
-   * Dependency-free SMPL neutral forward kinematics (Python 3.14 compatible; bypasses legacy `chumpy`).
-   * Exact **de Leva (1996)** segmental Center of Mass weighting mapped linearly onto SMPL-22 joints (including adjusted distal forearm+hand CoM ratio).
-   * Smooth logistic foot-contact probabilities ($p_L, p_R$) over physical toe-plane floor height, driving a continuous **Soft Base-of-Support (BoS) Mixture** ($w_{LR}, w_L, w_R$) that eliminates hard binary support-switching artifacts.
+All causal estimators (World CV-Kalman, Gated+Damped World CV, and frozen Turn-IMM) are evaluated strictly causally with **bit-exact zero future leakage** (`0.0` max diff under future perturbation), causal 5th-percentile floor height, causal pendulum length, and identical Classical Hof (2005/2008) Outer-Lateral $\text{MoS}_{ML}$.
 
-2. **Decoupled 2-Mode Turn-Aware IMM (`src/imm_filter.py`)**
-   * **Global Pelvis IMM:** Smoothly blends Mode 1 (Straight/Pause CV with exponentially damped yaw rate) and Mode 2 (Nonlinear Coordinated-Turn EKF with analytical $6 \times 6$ Jacobian), naturally inflating posterior covariance $P_t$ during turning hesitation via the IMM spread-of-means term.
-   * **Pelvis-Local Articulated Limb IMM:** Tracks lower-limb chains in the rotating pelvis frame with coast-only viscous damping, anatomical bone-length arc projection, a **Three-Tier Anti-Swap Gate** (Confidence + Bone-Length/Contralateral/Midline Crossover + Mahalanobis $\chi^2_{3,0.99}$), and a 50 ms exponential re-acquisition ramp.
-   * **Transport-Theorem Velocity Reconstruction:** Computes exact global velocities $\mathbf{v}_j = \mathbf{v}_p + R_y(\psi)\dot{\mathbf{u}}_j + \omega_\psi \frac{dR_y}{d\psi}\mathbf{u}_j$ and exports full pelvis + local posterior covariances for downstream probabilistic MoS propagation.
+### 1. Deterministic Reconstruction Across Two Continents & Four Sampling Rates (0.50 s Limb-Swap)
 
-3. **Monte Carlo Probabilistic Stability Engine (`src/mc_mos.py` — *Milestone 2 In Progress*)**
-   * Jointly samples $M = 500$ particles per frame from $(\hat{\mathbf{x}}_t, P_t)$ through sample-level soft foot polygons to output empirical $90\%/95\%$ intervals, $\hat{P}(\text{MoS}_{ML} < 0 \mid \mathbf{z}_{1:t})$, CRPS, and Flip-Detection AUROC.
+| Cohort & Rate | Method | Occ MPJPE | CoM Vel RMSE *(Occ / Reacq)* | Hof $\text{MoS}_{ML}$ MAE | Flip% *(Occ / Reacq)* | Subject $\rho$ / MAE |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`KUL-DT-T` 100 Hz** *(593 turns, 27 subj)* | Offline Spline* | `187.4 mm` | `32.8 / 47.6 cm/s` | `4.41 cm` | `7.96% / 1.66%` | `0.863` / `5.02 cm` |
+| | World CV-Kalman | `178.6 mm` | `8.4 / 24.7 cm/s` | `5.38 cm` | `8.32% / 0.94%` | `0.322` / `6.44 cm` |
+| | Gated+Damped World CV | `179.4 mm` | `8.4 / 15.6 cm/s` | `5.08 cm` | `12.58% / 0.94%` | `0.157` / `6.74 cm` |
+| | **Turn-IMM (Ours)** | **`124.0 mm`** | **`6.4 / 5.0 cm/s`** | **`1.83 cm`** | **`3.12% / 0.62%`** | **`0.965` / `1.21 cm`** |
+| **`KUL-DT-T` 33.3 Hz** *(593 turns, 27 subj)* | Offline Spline* | `180.3 mm` | `19.8 / 27.4 cm/s` | `4.53 cm` | `6.60% / 0.94%` | `0.767` / `4.54 cm` |
+| | World CV-Kalman | `172.1 mm` | `8.3 / 26.1 cm/s` | `5.07 cm` | `7.64% / 0.94%` | `0.400` / `5.96 cm` |
+| | Gated+Damped World CV | `173.6 mm` | `8.2 / 15.1 cm/s` | `4.68 cm` | `11.16% / 0.91%` | `0.249` / `6.03 cm` |
+| | **Turn-IMM (Ours)** | **`139.4 mm`** | **`6.6 / 4.6 cm/s`** | **`2.39 cm`** | **`4.51% / 0.67%`** | **`0.910` / `2.29 cm`** |
+| **`E-LC` 120 Hz** *(561 turns, 57 subj, Frozen)* | Offline Spline* | `173.8 mm` | `31.5 / 45.1 cm/s` | `5.41 cm` | `3.43% / 0.72%` | `0.849` / `5.22 cm` |
+| | World CV-Kalman | `164.6 mm` | `8.0 / 22.0 cm/s` | `7.77 cm` | `10.09% / 0.25%` | `0.250` / `9.83 cm` |
+| | Gated+Damped World CV | `168.5 mm` | `7.1 / 12.0 cm/s` | `7.40 cm` | `15.12% / 0.19%` | `0.194` / `10.43 cm` |
+| | **Turn-IMM (Ours, Frozen)** | **`95.8 mm`** | **`6.0 / 5.2 cm/s`** | **`2.88 cm`** | **`0.66% / 0.10%`** | **`0.952` / `1.02 cm`** |
+| **`E-LC` 30.0 Hz** *(561 turns, 57 subj, Frozen)* | Offline Spline* | `164.3 mm` | `16.5 / 22.5 cm/s` | `5.82 cm` | `3.74% / 0.18%` | `0.671` / `5.63 cm` |
+| | World CV-Kalman | `155.5 mm` | `7.7 / 23.5 cm/s` | `7.10 cm` | `8.47% / 0.18%` | `0.307` / `8.85 cm` |
+| | Gated+Damped World CV | `159.0 mm` | `6.8 / 11.6 cm/s` | `6.60 cm` | `13.56% / 0.12%` | `0.331` / `9.47 cm` |
+| | **Turn-IMM (Ours, Frozen)** | **`118.7 mm`** | **`6.3 / 4.7 cm/s`** | **`3.39 cm`** | **`1.50% / 0.15%`** | **`0.877` / `2.01 cm`** |
+
+*\*Offline Spline is non-causal (peeks at post-occlusion future frames).*
+
+### 2. Probabilistic Calibration & Clinical Abstention ($M = 500$ Monte Carlo + LOSO Conformal)
+
+| Cohort & Regime | PICP 90 / 95% | Per-Subj PICP90 | MPIW 90% | Brier *(CV $\to$ MC)* | ECE | Flip AUROC | Flip: Raw $\to$ Safe *(Flag%)* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `KUL-DT-T` 100 Hz — LOSO Visible | `90.0 / 94.9%` | `88.9 ± 5.0%` | `3.2 cm` | `0.0033 → 0.0020` | `0.002` | `0.947` | `0.26% → 0.03%` (`1.3%`) |
+| `KUL-DT-T` 100 Hz — LOSO Occ+Reacq | `90.9 / 96.1%` | `90.7 ± 4.7%` | `8.0 cm` | `0.0621 → 0.0164` | `0.013` | **`0.973`** | **`2.25% → 0.09%`** (`12.7%`) |
+| `KUL-DT-T` 33.3 Hz — LOSO Occ+Reacq | `89.9 / 95.8%` | `90.0 ± 4.9%` | `9.0 cm` | `0.0600 → 0.0204` | `0.026` | **`0.971`** | **`2.99% → 0.05%`** (`16.7%`) |
+| `E-LC` 120 Hz — Zero-Shot KUL $\to$ E-LC (Occ+Re) | `81.8 / 88.7%` | `81.3 ± 10.4%` | `8.8 cm` | `0.0728 → 0.0032` | **`0.004`** | **`0.993`** | **`0.38% → 0.01%`** (`2.8%`) |
+| `E-LC` 120 Hz — In-Site 57-Subj LOSO (Occ+Re) | **`89.8 / 94.9%`** | `88.9 ± 8.2%` | `11.9 cm` | `0.0728 → 0.0037` | `0.009` | **`0.993`** | **`0.38% → 0.00%`** (`4.8%`) |
+| `E-LC` 30.0 Hz — In-Site 57-Subj LOSO (Occ+Re) | **`89.2 / 94.5%`** | `89.2 ± 9.6%` | `13.6 cm` | `0.0616 → 0.0067` | `0.015` | **`0.993`** | **`0.69% → 0.01%`** (`6.9%`) |
+
+### 3. Clinical Mixed-Effects LMM Inference Protection (`run_clinical_stats_audit.py`)
+
+| Method | `KUL-DT-T` 100 Hz: Freezer vs. Non-Freezer LMM $\beta \pm \text{SE}$ *(LRT $p$)* | `E-LC` 120 Hz: OFF vs. ON Levodopa LMM $\beta \pm \text{SE}$ *(LRT $p$)* | Clinical Audit |
+| :--- | :---: | :---: | :---: |
+| **Ground-Truth** | **`+3.29 ± 1.26 cm`** *($p = 0.0107$, ICC $= 0.45$)* | **`+1.40 ± 0.41 cm`** *($p = 6.65\times 10^{-4}$, ICC $= 0.39$)* | Reference |
+| World CV-Kalman | `+1.04 ± 0.66 cm` *($p = 0.1117$ — **erased**)* | `+0.91 ± 0.51 cm` *($p = 0.0759$ — **erased**)* | **2/2 LOST (Type II)** |
+| Gated+Damped World CV | `+1.01 ± 0.89 cm` *($p = 0.2443$ — **erased**)* | `+1.92 ± 0.70 cm` *($p = 0.0064$, SE $+71\%$)* | **1/2 LOST** |
+| **Turn-IMM (Ours)** | **`+3.35 ± 1.36 cm`** *($p = 0.0155$, ICC $= 0.47$)* | **`+1.66 ± 0.44 cm`** *($p = 2.13\times 10^{-4}$, ICC $= 0.34$)* | **2/2 PRESERVED** |
+
+### 4. Realism Audits Across All 593 `KUL-DT-T` Turns (`run_ablation_study.py`)
+
+* **Occlusion Duration Sweep (`0.25 s → 0.50 s → 0.75 s`):** Turn-IMM **`0.88 → 1.83 → 3.14 cm`** vs. World CV-Kalman (`4.40 → 5.43 → 6.37 cm`) and Gated World CV (`2.84 → 5.12 → 6.69 cm`).
+* **Inner-Pivot Leg Occlusion (`0.50 s`):** Turn-IMM **`1.92 cm`** (`87.6 mm` MPJPE, `3.30%` Flip) vs. Gated World CV (`3.33 cm`), World CV (`4.48 cm`), Offline Spline (`4.99 cm`).
+* **15 mm AR(1) 22-Joint Monocular Pose Noise + Limb-Swap:** Turn-IMM **`4.26 cm`** (`6.27%` Flip) vs. Spline (`6.43 cm`), Gated World CV (`6.79 cm`), World CV (`6.95 cm`).
+* **Virtual Fixed-Camera Ray-Cast Self-Occlusion + 10 mm AR(1) Noise (`591/593` turns naturally triggered):** Turn-IMM **`3.64 cm`** (`90.9 mm` MPJPE, `4.05%` Flip) vs. Gated World CV (`4.61 cm`), World CV (`5.13 cm`), Spline (`5.56 cm`).
+
+---
+
+## Single-Core Streaming Latency & Causality
+
+Measured strictly frame-by-frame (`TurnIMMOnlineTracker.step()` + `propagate_mc_mos_frame()` + online conformal gate) on a single ARM64 CPU thread (`OMP/BLAS threads = 1`, 20 real `E-LC` turns):
+* **Bit-Exact Causality Invariance Verified:** Perturbing all future frames $t > t_{\text{cut}}$ by $+99\text{ m}$ yields `0.0` difference across `rec_pos`, `rec_vel`, `local_covs`, `floor_y_causal`, `l_pend_causal`, and `MC-MoS`.
+* **120 Hz MoCap:** `1.115 ms/frame` (**`897.2 Hz`**, `7.5×` real-time) for full end-to-end `Turn-IMM + M=500 MC + Conformal Gate`.
+* **30.0 Hz Clinical Video:** **`1.049 ms/frame`** (**`953.1 Hz`**, **`31.8×` real-time headroom**, `< 3.2%` of the 33.33 ms budget).
 
 ---
 
@@ -64,73 +92,56 @@ Evaluated on a subject-stratified benchmark of **24 turning trials across 24 uni
 
 ```text
 turn_mos_gate/
-├── docs/
-│   └── RESEARCH_PROPOSAL.md        # Full mathematical spec, novelty audit & experimental plan
 ├── src/
-│   ├── __init__.py
-│   ├── kinematics.py               # Pure-NumPy SMPL FK, de Leva CoM, Soft-BoS & Hof MoS
-│   ├── imm_filter.py               # Decoupled 2-Mode Turn-Aware IMM + Three-Tier Anti-Swap Gate
-│   └── mc_mos.py                   # [Milestone 2] Vectorized Monte Carlo MoS & calibration engine
-├── outputs/
-│   ├── gate_proof_plot.png         # Initial 48-hour feasibility proof (v1)
-│   ├── gate_proof_plot_v2.png      # Reviewer-hardened soft-BoS & AR(1) swap baseline (v2)
-│   └── imm_gate_comparison.png     # Milestone 1 Turn-IMM vs. Spline & CV-Kalman comparison
-├── run_48hr_gate.py                # Subject-stratified baseline feasibility harness
-├── run_imm_benchmark.py            # Milestone 1 Turn-IMM benchmark & diagnostic visualizer
-├── data/                           # [Gitignored] Place CARE-PD pickles here (e.g., KUL-DT-T_canonical.pkl)
-└── models/                         # [Gitignored] Place SMPL_NEUTRAL.pkl under models/smpl/
+│   ├── kinematics.py               # Pure-NumPy SMPL FK, de Leva CoM, Soft-BoS & Classical Hof Outer-Lateral MoS_ML
+│   ├── imm_filter.py               # Strictly causal TurnIMMOnlineTracker.step(), 3-Tier Anti-Swap Gate & causal CV baselines
+│   ├── mc_mos.py                   # Vectorized M=500 Monte Carlo Soft-BoS propagation (batch + single-frame streaming)
+│   └── corruption.py               # AR(1) limb-swap, 22-joint AR(1) pose noise, virtual camera ray-cast self-occlusion, Spline
+├── run_full_study.py               # 593-turn KUL-DT-T study (100 & 33.3 Hz), 27-subject LOSO conformal & clinical retention
+├── run_ablation_study.py           # 593-turn component ablation, duration sweep, inner-pivot, 15 mm noise & ray-cast audits
+├── run_cross_site_elc.py           # 561-bout deduplicated Emory E-LC validation (120 & 30.0 Hz), zero-shot vs. in-site LOSO
+├── run_clinical_stats_audit.py     # Two-continent Bout MWU, Subject MWU/Welch, Paired Wilcoxon & Sherman-Morrison REML LMM
+├── run_latency_benchmark.py        # Bit-exact causality assertion + single-core true frame-by-frame streaming latency
+├── run_probabilistic_eval.py       # 24-subject probabilistic verification & hero Figure 1 generator
+├── outputs/                        # All 300 DPI publication figures and JSON summaries
+├── data/                           # [Gitignored] CARE-PD pickles (KUL-DT-T_canonical.pkl, E-LC.pkl)
+└── models/                         # [Gitignored] SMPL_NEUTRAL.pkl under models/smpl/
 ```
 
 ---
 
 ## Quickstart
 
-### 1. Environment Setup
 ```bash
-git clone [https://github.com/kusalxn0506/turn-mos-probabilistic-pd.git](https://github.com/kusalxn0506/turn-mos-probabilistic-pd.git)
-cd turn-mos-probabilistic-pd
 python3 -m venv .venv
 source .venv/bin/activate
 pip install numpy scipy matplotlib
+
+# 1. Verify bit-exact causality (0.0 leak) & single-core streaming latency (~1.05 ms/frame)
+python run_latency_benchmark.py
+
+# 2. Generate hero Figure 1 (24-subject strictly causal conformal Hof MoS_ML)
+python run_probabilistic_eval.py
+
+# 3. Run full two-continent benchmarks, ablations, realism audits & mixed-effects LMMs
+python run_full_study.py
+python run_ablation_study.py
+python run_cross_site_elc.py
+python run_clinical_stats_audit.py
 ```
-
-### 2. Required External Assets (Not Redistributed)
-Due to clinical data governance and SMPL licensing, dataset and body-model files are excluded from version control:
-1. Download the `KUL-DT-T` cohort from the [CARE-PD Benchmark](https://huggingface.co/datasets/vida-adl/CARE-PD) and place `KUL-DT-T_canonical.pkl` inside `data/`.
-2. Obtain `SMPL_NEUTRAL.pkl` from the [official SMPL portal](https://smpl.is.tue.mpg.de/) and place it at `models/smpl/SMPL_NEUTRAL.pkl`.
-
-### 3. Run Benchmarks
-```bash
-# Run the reviewer-hardened baseline gate (Offline Spline vs. Causal CV-Kalman)
-python run_48hr_gate.py
-
-# Run Milestone 1 benchmark (2-Mode Turn-Aware IMM vs. baselines across 24 unique subjects)
-python run_imm_benchmark.py
-```
-
----
-
-## Development Roadmap
-
-- [x] **48-Hour Feasibility Gate:** Verified 593 turning trials ($\ge 75^\circ, \ge 2.2\text{ s}$) in `KUL-DT-T` and confirmed the MPJPE vs. MoS decision-flip paradox.
-- [x] **Milestone 1 (`src/imm_filter.py`):** Implemented and tuned the decoupled 2-Mode Turn-Aware IMM + Three-Tier Anti-Swap Gate; validated across 24 unique subjects.
-- [ ] **Milestone 2 (`src/mc_mos.py`):** Implement vectorized $M=500$ Monte Carlo MoS propagation, 90%/95% PICP calibration, CRPS, and Flip-Detection AUROC evaluation.
-- [ ] **Milestone 3 (Full Clinical Study):** Scale to all 593 `KUL-DT-T` trials + `E-LC` cross-cohort validation, 30 Hz clinical frame-rate stress tests, Freezer vs. Non-Freezer association retention, and ablation tables.
 
 ---
 
 ## Citation & Disclaimer
 
-If you reference this framework or benchmark methodology in academic work:
-
 ```bibtex
 @misc{nirmala2026turnmos,
-  author       = {Nirmala, Kusal},
-  title        = {From Occluded Joints to Uncertain Stability: Turn-Aware Probabilistic Biomechanical Assessment of Parkinsonian Turning},
+  author       = {Nirmala, SWM Kusal},
+  title        = {From Occluded Joints to Uncertain Stability: Strictly Causal Turn-Aware Probabilistic Biomechanical Assessment of Parkinsonian Turning},
   year         = {2026},
   publisher    = {GitHub},
-  howpublished = {\url{[https://github.com/kusalxn0506/turn-mos-probabilistic-pd](https://github.com/kusalxn0506/turn-mos-probabilistic-pd)}}
+  howpublished = {\url{https://github.com/kusalxn0506/turn-mos-probabilistic-pd}}
 }
 ```
 
-> **Clinical Disclaimer:** This codebase is developed strictly for academic computational biomechanics research. Model-derived Margin of Stability distributions and boundary-crossing probabilities $\hat{P}(\text{MoS}_{ML} < 0)$ reflect kinematic uncertainty and are **not** clinical fall-risk diagnoses or medical advice.
+> **Clinical Disclaimer:** This codebase is developed strictly for academic computational biomechanics research. Model-derived Margin of Stability distributions and boundary-crossing probabilities $\hat{P}(\text{MoS}_{ML} < 0 \mid \mathbf{z}_{1:t})$ reflect kinematic uncertainty and are **not** clinical fall-risk diagnoses or medical advice.
