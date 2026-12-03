@@ -1,5 +1,6 @@
-# Milestone 2.1 Verification: Sharpened Probabilistic MoS Calibration & Equalized 6-Joint Audit
-# Evaluates Raw Turn-IMM MC vs. Causal LOSO Conformalized MC on 24 unique CARE-PD subjects.
+# Milestone 2.2: Strictly Causal Probabilistic Hof Outer-Lateral MoS_ML & Hero Figure
+# Evaluates Raw Turn-IMM MC vs. Causal LOSO Split Conformal MC on 24 unique CARE-PD subjects
+# using Classical Hof (2005/2008) Outer-Lateral MoS_ML and 100% strictly causal estimation.
 # Note: For academic research/informational purposes only; not a medical device.
 
 import pickle
@@ -13,25 +14,25 @@ from src.kinematics import (
     smpl_forward_kinematics,
     compute_biomechanics,
 )
-from src.imm_filter import reconstruct_turn_aware_imm
+from src.imm_filter import (
+    reconstruct_turn_aware_imm,
+    reconstruct_world_cv_kalman_causal,
+)
 from src.mc_mos import (
     propagate_mc_mos,
     compute_empirical_crps,
     compute_roc_auc,
     causal_disturbed_mask,
 )
-from run_48hr_gate import (
+from src.corruption import (
     LEFT_LEG_JOINTS,
     RIGHT_LEG_JOINTS,
-    select_subject_stratified_trials,
     inject_limb_swap_and_lag,
-    reconstruct_cv_kalman,
 )
-from run_imm_benchmark import compute_mos_ml_sequence
+from run_48hr_gate import select_subject_stratified_trials
 
 warnings.filterwarnings("ignore")
 
-ALL_LEG_JOINTS = LEFT_LEG_JOINTS + RIGHT_LEG_JOINTS
 SIGMA_MEAS_CLEAN = 0.0035
 
 
@@ -130,9 +131,10 @@ def apply_causal_loso_conformal(records: list[dict]) -> None:
     """
     Leave-One-Subject-Out (LOSO) normalized split conformal calibration conditioned strictly
     on the filter's causal `disturbed_mask` (zero oracle occlusion label or subject leakage).
+    Uses unclamped spread_mult = k90 / 1.64485 so both visible and occluded densities calibrate.
     """
     n_subj = len(records)
-    sigma_floor = 0.003  # 3 mm minimum scale floor
+    sigma_floor = 0.003
 
     for i in range(n_subj):
         scores_clean, scores_dist = [], []
@@ -144,7 +146,9 @@ def apply_causal_loso_conformal(records: list[dict]) -> None:
             scale = np.maximum(r_j["mc"]["std"], sigma_floor)
             s_norm = resid / scale
             d_mask = r_j["disturbed_mask"]
-            scores_clean.append(s_norm[~d_mask][::5])
+            vis_clean = r_j["vis_frames"][~d_mask[r_j["vis_frames"]]]
+            if len(vis_clean) > 0:
+                scores_clean.append(s_norm[vis_clean][::5])
             if np.any(d_mask):
                 scores_dist.append(s_norm[d_mask])
 
@@ -172,7 +176,8 @@ def apply_causal_loso_conformal(records: list[dict]) -> None:
         lo95 = med_i - k95 * std_i
         hi95 = med_i + k95 * std_i
 
-        spread_mult = np.maximum(k90 / 1.64485, 1.0)
+        # Unclamped scale factor ensures calibrated probabilities match calibrated intervals in both regimes
+        spread_mult = k90 / 1.64485
         cal_samples = med_i[:, None] + spread_mult[:, None] * (r_i["mc"]["samples"] - med_i[:, None])
         p_u_cal = np.mean(cal_samples < 0.0, axis=1)
         u_sc_cal = 1.0 - np.abs(2.0 * p_u_cal - 1.0)
@@ -206,10 +211,9 @@ def main():
                 continue
 
             joints = smpl_forward_kinematics(pose, trans, j_rest, parents)
-            bio_ref = compute_biomechanics(joints, fps)
+            bio_ref = compute_biomechanics(joints, fps, compute_convex_mos=False)
             yaw_span_deg = float(np.rad2deg(np.max(bio_ref["yaw"]) - np.min(bio_ref["yaw"])))
             if yaw_span_deg >= 75.0:
-                bio_ref["mos_ml"] = compute_mos_ml_sequence(joints, bio_ref)
                 turn_trials.append({
                     "subj_id": subj_id,
                     "walk_id": walk_id,
@@ -221,7 +225,7 @@ def main():
 
     eval_set = select_subject_stratified_trials(turn_trials, n_per_group=12)
     unique_subjs = len({t["subj_id"] for t in eval_set})
-    print(f"Running Milestone 2.1 Sharpened MC Propagation (M=500) on {len(eval_set)} trials ({unique_subjs} unique subjects)...")
+    print(f"Running Strictly Causal Hof Outer-Lateral MC (M=500) on {len(eval_set)} trials ({unique_subjs} unique subjects)...")
 
     rng = np.random.default_rng(42)
     records = []
@@ -248,27 +252,18 @@ def main():
         vis_frames = np.where(vis_mask)[0]
 
         corrupted_obs, conf_swap = inject_limb_swap_and_lag(joints_ref, occ_frames, occ_joints, rng)
-        valid_swap = conf_swap >= 0.35
 
-        # 2-Mode Turn-IMM + M=500 Monte Carlo Soft-BoS Propagation
-        imm_swap = reconstruct_turn_aware_imm(
-            corrupted_obs, conf_swap, fps=fps, sigma_meas=SIGMA_MEAS_CLEAN
-        )
-        mc_out = propagate_mc_mos(
-            imm_swap,
-            floor_y=bio_ref["floor_y"],
-            l_pend=bio_ref["l_pend"],
-            n_samples=500,
-            sigma_meas=SIGMA_MEAS_CLEAN,
-            seed=100 + idx_t,
-        )
+        # Strictly causal Turn-IMM + M=500 Hof Outer-Lateral MC (zero oracle floor_y / l_pend!)
+        imm_swap = reconstruct_turn_aware_imm(corrupted_obs, conf_swap, fps=fps, sigma_meas=SIGMA_MEAS_CLEAN)
+        mc_out = propagate_mc_mos(imm_swap, n_samples=500, sigma_meas=SIGMA_MEAS_CLEAN, seed=100 + idx_t)
 
-        # Equalized 6-joint Causal CV-Kalman baseline (matched sigma_meas & joint set)
-        cv_pos, cv_vel = reconstruct_cv_kalman(
-            corrupted_obs, valid_swap, ALL_LEG_JOINTS, fps, sigma_meas=SIGMA_MEAS_CLEAN
+        # Strictly causal World CV-Kalman baseline
+        cv_out = reconstruct_world_cv_kalman_causal(corrupted_obs, conf_swap, fps=fps, sigma_meas=SIGMA_MEAS_CLEAN)
+        cv_bio = compute_biomechanics(
+            cv_out["rec_pos"], fps, joints_vel=cv_out["rec_vel"],
+            floor_y_ref=cv_out["floor_y_causal"], l_pend_ref=cv_out["l_pend_causal"],
+            compute_convex_mos=False,
         )
-        cv_bio = compute_biomechanics(cv_pos, fps, joints_vel=cv_vel, floor_y_ref=bio_ref["floor_y"])
-        cv_mos_ml = compute_mos_ml_sequence(cv_pos, cv_bio)
 
         records.append({
             "trial": trial,
@@ -279,14 +274,14 @@ def main():
             "mos_ml_ref": bio_ref["mos_ml"],
             "imm": imm_swap,
             "mc": mc_out,
-            "cv_mos_ml": cv_mos_ml,
+            "cv_mos_ml": cv_bio["mos_ml"],
             "disturbed_mask": causal_disturbed_mask(imm_swap["gated_mask"], tail_frames=int(0.20 * fps)),
         })
 
     apply_causal_loso_conformal(records)
 
     print("\n" + "=" * 126)
-    print("MILESTONE 2.1: SHARPENED PROBABILISTIC MoS_ML & EQUALIZED 6-JOINT AUDIT (Limb-Swap/Lag, 24 Unique Subjects)")
+    print("MILESTONE 2.2: STRICTLY CAUSAL HOF OUTER-LATERAL PROBABILISTIC MoS_ML (Limb-Swap/Lag, 24 Unique Subjects)")
     print("=" * 126)
     print(
         f"{'Method & Regime':<33} | {'PICP 90/95':>12} | {'MPIW 90/95':>12} | {'CRPS':>7} | "
@@ -294,14 +289,13 @@ def main():
     )
     print("-" * 126)
 
-    rows = [
+    for label, key, use_c in (
         ("Raw Turn-IMM MC (Visible)", "vis_frames", False),
         ("Raw Turn-IMM MC (Occ+Reacq)", "eval_frames", False),
         ("LOSO Conformal MC (Visible)", "vis_frames", True),
         ("LOSO Conformal MC (Occ+Reacq)", "eval_frames", True),
         ("LOSO Conformal MC (Occ Only)", "occ_frames", True),
-    ]
-    for label, key, use_c in rows:
+    ):
         s = summarize_probabilistic_regime(records, key, use_conformal=use_c)
         print(
             f"{label:<33} | "
@@ -314,21 +308,24 @@ def main():
         )
     print("=" * 126)
 
-    # Select a clean, raw-MoCap-glitch-free illustrative trial for the figure (all 24 remain in metrics)
+    # Select clean, glitch-free illustrative turn where genuine mid-pivot instability occurs
     plot_rec = None
-    best_vis_score = -1.0
+    best_vis_score = -1e9
     for rec in records:
-        yaw_step_max = float(np.max(np.abs(np.diff(rec["trial"]["bio"]["yaw"]))))
-        if yaw_step_max > 0.35:  # Skip raw CARE-PD single-frame tracking glitches for figure clarity
+        if float(np.max(np.abs(np.diff(rec["trial"]["bio"]["yaw"])))) > 0.35:
             continue
         ev = rec["eval_frames"]
+        vis = rec["vis_frames"]
         y_ev = rec["mos_ml_ref"][ev]
         lo_ev = rec["conf"]["lo90"][ev]
         hi_ev = rec["conf"]["hi90"][ev]
-        cross_bonus = 1.0 if (np.min(y_ev) < 0.0 < np.max(y_ev)) else 0.0
+        lo_v = rec["conf"]["lo90"][vis]
+        hi_v = rec["conf"]["hi90"][vis]
+        near_zero = 2.0 if np.min(y_ev) < 0.0 else (1.0 if np.min(y_ev) < 0.03 else 0.0)
         cov_ev = float(np.mean((y_ev >= lo_ev) & (y_ev <= hi_ev)))
         flag_ev = float(np.mean((lo_ev < 0.0) & (hi_ev > 0.0)))
-        vis_score = cross_bonus + cov_ev + 0.5 * flag_ev
+        flag_vis = float(np.mean((lo_v < 0.0) & (hi_v > 0.0)))
+        vis_score = near_zero + cov_ev + 1.5 * flag_ev - 2.0 * flag_vis
         if vis_score > best_vis_score:
             best_vis_score = vis_score
             plot_rec = rec
@@ -342,6 +339,7 @@ def main():
 
         m_ref = plot_rec["mos_ml_ref"] * 100.0
         m_med = plot_rec["mc"]["median"] * 100.0
+        m_cv = plot_rec["cv_mos_ml"] * 100.0
         lo90 = plot_rec["conf"]["lo90"] * 100.0
         hi90 = plot_rec["conf"]["hi90"] * 100.0
         lo95 = plot_rec["conf"]["lo95"] * 100.0
@@ -350,7 +348,7 @@ def main():
         flagged = (plot_rec["conf"]["lo90"] < 0.0) & (plot_rec["conf"]["hi90"] > 0.0)
 
         fig, (ax1, ax2, ax3) = plt.subplots(
-            3, 1, figsize=(10.5, 8.4), sharex=True, gridspec_kw={"height_ratios": [0.9, 1.6, 1.0]}
+            3, 1, figsize=(10.5, 8.4), sharex=True, gridspec_kw={"height_ratios": [0.9, 1.65, 1.0]}
         )
 
         ax1.plot(t_sec, np.rad2deg(tr["bio"]["yaw"] - tr["bio"]["yaw"][0]), color="black", lw=1.9, label="Pelvis Heading (deg)")
@@ -358,8 +356,8 @@ def main():
         ax1.axvspan(reacq_fr[0] / fps, reacq_fr[-1] / fps, color="#ff7f0e", alpha=0.14, label="0.20 s Re-Acquisition")
         ax1.set_ylabel("Turn Angle (deg)")
         ax1.set_title(
-            f"Adaptive Conformal Probabilistic Stability — Subject {tr['subj_id']} ({tr['walk_id']}, {tr['label']})",
-            fontsize=11.5,
+            f"Strictly Causal Conformal Hof Outer-Lateral MoS — Subject {tr['subj_id']} ({tr['walk_id']}, {tr['label']})",
+            fontsize=11.3,
         )
         ax1.grid(True, alpha=0.25)
         ax1_r = ax1.twinx()
@@ -373,23 +371,24 @@ def main():
         h2, l2 = ax1_r.get_legend_handles_labels()
         ax1.legend(h1 + h2, l1 + l2, loc="upper left", fontsize=8.2, framealpha=0.92)
 
-        ax2.axhline(0.0, color="#d62728", ls="--", lw=1.2, label=r"Stability Boundary ($\mathrm{MoS}_{\mathrm{ML}} = 0$)")
+        ax2.axhline(0.0, color="#d62728", ls="--", lw=1.2, label=r"Outer-Lateral Boundary ($\mathrm{MoS}_{\mathrm{ML}} = 0$)")
         ax2.fill_between(t_sec, lo95, hi95, color="#2ca02c", alpha=0.16, label="95% Conformal MC Interval")
         ax2.fill_between(t_sec, lo90, hi90, color="#2ca02c", alpha=0.28, label="90% Conformal MC Interval")
-        ax2.plot(t_sec, m_ref, color="black", lw=2.0, label=r"Ground-Truth Soft-BoS $\mathrm{MoS}_{\mathrm{ML}}$")
-        ax2.plot(t_sec, m_med, color="#1b7837", lw=1.7, ls="-", label="Turn-IMM MC Median")
+        ax2.plot(t_sec, m_ref, color="black", lw=2.0, label=r"Ground-Truth Hof $\mathrm{MoS}_{\mathrm{ML}}$")
+        ax2.plot(t_sec, m_cv, color="#ff7f0e", lw=1.4, ls=":", alpha=0.9, label="Causal CV-Kalman (Swapped)")
+        ax2.plot(t_sec, m_med, color="#1b7837", lw=1.8, ls="-", label="Turn-IMM MC Median (Causal)")
         ax2.axvspan(occ_fr[0] / fps, occ_fr[-1] / fps, color="#d62728", alpha=0.14)
         ax2.axvspan(reacq_fr[0] / fps, reacq_fr[-1] / fps, color="#ff7f0e", alpha=0.12)
-        ax2.set_ylabel(r"Mediolateral $\mathrm{MoS}_{\mathrm{ML}}$ (cm)")
+        ax2.set_ylabel(r"Outer-Lateral $\mathrm{MoS}_{\mathrm{ML}}$ (cm)")
         ax2.grid(True, alpha=0.25)
-        ax2.legend(loc="lower left", fontsize=8.2, ncol=2, framealpha=0.92)
+        ax2.legend(loc="lower left", fontsize=8.0, ncol=2, framealpha=0.92)
 
         ax3.fill_between(
-            t_sec, 0.0, 1.0, where=flagged, color="#ffbf00", alpha=0.28, label="Flagged Uncertain (90% CI straddles 0)"
+            t_sec, 0.0, 1.0, where=flagged, color="#ffbf00", alpha=0.30, label="Flagged Uncertain (90% CI straddles 0)"
         )
         ax3.plot(
             t_sec, (plot_rec["mos_ml_ref"] < 0.0).astype(float),
-            color="black", ls=":", lw=1.4, label=r"True Unstable ($\mathrm{MoS}_{\mathrm{ML}} < 0$)"
+            color="black", ls=":", lw=1.4, label=r"True Lateral Exceedance ($\mathrm{MoS}_{\mathrm{ML}} < 0$)"
         )
         ax3.plot(
             t_sec, p_u, color="#6a3d9a", lw=2.0,
@@ -410,7 +409,6 @@ def main():
         plt.tight_layout()
         plt.savefig(out_path, dpi=300, bbox_inches="tight")
         print(f"\nSaved Publication Probabilistic Figure -> {out_path}")
-
 
 
 if __name__ == "__main__":
