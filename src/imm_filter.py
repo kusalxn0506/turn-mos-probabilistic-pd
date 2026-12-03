@@ -1,10 +1,18 @@
-# Milestone 1 (v1.2 — Visible-Frame Sharpness & Covariance Calibration Patch)
-# Tightens high-confidence tracking (sigma_meas=3.5mm, pelvis=2.5mm) and raises limb agility
-# to eliminate visible stance-to-swing phase lag while preserving near-oracle swap rejection.
-# Note: For research/informational purposes only; not a medical device.
+# Milestone 1/2 (v2.0 — 100% Strictly Causal Streaming Turn-Aware IMM Engine)
+# Architecture:
+#   - True frame-by-frame online tracker `TurnIMMOnlineTracker.step(joints_t, conf_t)`
+#   - ZERO non-causal operations (no filtfilt, no future finite-diff, no whole-clip peeking)
+#   - Stage 1: Global Pelvis 2-Mode IMM (Straight/Pause CV + Nonlinear Coordinated-Turn EKF)
+#   - Upper Body & Hips (15 joints): Vectorized causal pelvis-local CV-Kalman + transport velocity
+#   - Stage 2: Lower-Limb Articulated 2-Mode IMM (Stance/Hold + Active Swing) with Three-Tier
+#     Anti-Swap Gate, online causal bone-length tracking, and exact rigid-body transport velocity
+#   - Online stance-gated causal floor_y[t] and pendulum length l_pend[t]
+# Note: For academic research/informational purposes only; not a medical device.
 
+import bisect
 import numpy as np
 from src.kinematics import (
+    DE_LEVA_JOINT_WEIGHTS,
     J_PELVIS,
     J_L_HIP,
     J_R_HIP,
@@ -14,13 +22,13 @@ from src.kinematics import (
     J_R_ANKLE,
     J_L_FOOT,
     J_R_FOOT,
-    compute_pelvis_heading,
-    lowpass_butterworth,
 )
 
 # Lower-limb kinematic chains (processed parent -> child)
 LEFT_CHAIN = [(J_L_HIP, J_L_KNEE), (J_L_KNEE, J_L_ANKLE), (J_L_ANKLE, J_L_FOOT)]
 RIGHT_CHAIN = [(J_R_HIP, J_R_KNEE), (J_R_KNEE, J_R_ANKLE), (J_R_ANKLE, J_R_FOOT)]
+LEG_JOINTS = [J_L_KNEE, J_R_KNEE, J_L_ANKLE, J_R_ANKLE, J_L_FOOT, J_R_FOOT]
+UPPER_JOINTS = [j for j in range(22) if j not in ([J_PELVIS] + LEG_JOINTS)]
 CONTRALATERAL_PAIR = {
     J_L_KNEE: J_R_KNEE, J_R_KNEE: J_L_KNEE,
     J_L_ANKLE: J_R_ANKLE, J_R_ANKLE: J_L_ANKLE,
@@ -57,6 +65,51 @@ def drot_y_dyaw(yaw: float) -> np.ndarray:
     ], dtype=np.float64)
 
 
+def _inv_det_3x3_sym(S: np.ndarray) -> tuple[np.ndarray, float]:
+    """Closed-form inverse and determinant of a 3x3 symmetric positive-definite matrix."""
+    s00 = float(S[0, 0]) + 1e-9
+    s01 = 0.5 * (float(S[0, 1]) + float(S[1, 0]))
+    s02 = 0.5 * (float(S[0, 2]) + float(S[2, 0]))
+    s11 = float(S[1, 1]) + 1e-9
+    s12 = 0.5 * (float(S[1, 2]) + float(S[2, 1]))
+    s22 = float(S[2, 2]) + 1e-9
+
+    c00 = s11 * s22 - s12 * s12
+    c01 = s02 * s12 - s01 * s22
+    c02 = s01 * s12 - s02 * s11
+    det = s00 * c00 + s01 * c01 + s02 * c02
+    if det <= 1e-24:
+        S_reg = _sym_pd(S, eps=1e-6)
+        return np.linalg.inv(S_reg), float(max(np.linalg.det(S_reg), 1e-24))
+
+    c11 = s00 * s22 - s02 * s02
+    c12 = s01 * s02 - s00 * s12
+    c22 = s00 * s11 - s01 * s01
+    inv_det = 1.0 / det
+    S_inv = np.array([
+        [c00 * inv_det, c01 * inv_det, c02 * inv_det],
+        [c01 * inv_det, c11 * inv_det, c12 * inv_det],
+        [c02 * inv_det, c12 * inv_det, c22 * inv_det],
+    ], dtype=np.float64)
+    return S_inv, det
+
+
+_LOG_2PI_3 = 3.0 * float(np.log(2.0 * np.pi))
+
+
+def _log_mvn_3d_and_inv(innov: np.ndarray, S: np.ndarray) -> tuple[float, np.ndarray, float]:
+    """Simultaneous 3D Gaussian log-likelihood, S^-1, and Mahalanobis d^2 without LAPACK overhead."""
+    S_inv, det = _inv_det_3x3_sym(S)
+    i0, i1, i2 = float(innov[0]), float(innov[1]), float(innov[2])
+    maha = (
+        i0 * (S_inv[0, 0] * i0 + S_inv[0, 1] * i1 + S_inv[0, 2] * i2)
+        + i1 * (S_inv[1, 0] * i0 + S_inv[1, 1] * i1 + S_inv[1, 2] * i2)
+        + i2 * (S_inv[2, 0] * i0 + S_inv[2, 1] * i1 + S_inv[2, 2] * i2)
+    )
+    ll = -0.5 * (_LOG_2PI_3 + float(np.log(det)) + maha)
+    return ll, S_inv, maha
+
+
 def _sym_pd(mat: np.ndarray, eps: float = 1e-10) -> np.ndarray:
     """Enforce symmetry and strict positive-definiteness on covariance matrices."""
     out = 0.5 * (mat + mat.T)
@@ -66,6 +119,8 @@ def _sym_pd(mat: np.ndarray, eps: float = 1e-10) -> np.ndarray:
 
 def _log_mvn_pdf(innov: np.ndarray, cov_s: np.ndarray) -> float:
     """Numerically stable log Gaussian likelihood N(innov; 0, cov_s)."""
+    if len(innov) == 3:
+        return _log_mvn_3d_and_inv(innov, cov_s)[0]
     d = len(innov)
     s_reg = _sym_pd(cov_s, eps=1e-9)
     sign, logdet = np.linalg.slogdet(s_reg)
@@ -85,9 +140,6 @@ def _make_markov_pi(dt: float, tau_stay_1: float = 1.0, tau_stay_2: float = 0.8)
     ], dtype=np.float64)
 
 
-# =====================================================================
-# 2. GLOBAL PELVIS 2-MODE IMM (Mode 1: Straight CV | Mode 2: Coordinated Turn EKF)
-# =====================================================================
 def _ct_predict_and_jacobian(x: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray]:
     """
     Nonlinear Coordinated-Turn transition for pelvis state [x, z, vx, vz, psi, omega]^T
@@ -129,175 +181,6 @@ def _ct_predict_and_jacobian(x: np.ndarray, dt: float) -> tuple[np.ndarray, np.n
     return x_next, F
 
 
-def run_pelvis_turn_imm(
-    pelvis_xyz: np.ndarray,
-    yaw_obs: np.ndarray,
-    fps: float = 100.0,
-) -> dict:
-    """
-    2-Mode IMM for global pelvis trajectory:
-      - Mode 1 (Straight / Pause CV): equal linear agility, exponentially damped yaw rate -> 0
-      - Mode 2 (Coordinated Turn EKF): rotational velocity coupling + sustained yaw rate agility
-    """
-    T = len(pelvis_xyz)
-    dt = 1.0 / fps
-
-    tau_w = 0.12
-    e_w = float(np.exp(-dt / tau_w))
-    F_cv = np.eye(6, dtype=np.float64)
-    F_cv[0, 2] = dt
-    F_cv[1, 3] = dt
-    F_cv[4, 5] = tau_w * (1.0 - e_w)
-    F_cv[5, 5] = e_w
-
-    def _build_pelvis_q(sigma_lin: float, sigma_ang: float) -> np.ndarray:
-        q = np.zeros((6, 6), dtype=np.float64)
-        q_pos = (sigma_lin ** 2) * np.array([[(dt ** 4) / 4.0, (dt ** 3) / 2.0],
-                                             [(dt ** 3) / 2.0, dt ** 2]])
-        q_ang = (sigma_ang ** 2) * np.array([[(dt ** 4) / 4.0, (dt ** 3) / 2.0],
-                                             [(dt ** 3) / 2.0, dt ** 2]])
-        for pos_i, vel_i in [(0, 2), (1, 3)]:
-            q[pos_i, pos_i], q[pos_i, vel_i] = q_pos[0, 0], q_pos[0, 1]
-            q[vel_i, pos_i], q[vel_i, vel_i] = q_pos[1, 0], q_pos[1, 1]
-        q[4, 4], q[4, 5] = q_ang[0, 0], q_ang[0, 1]
-        q[5, 4], q[5, 5] = q_ang[1, 0], q_ang[1, 1]
-        return q
-
-    Q_modes = [
-        _build_pelvis_q(sigma_lin=1.8, sigma_ang=0.25),  # Mode 1: Straight / Freeze
-        _build_pelvis_q(sigma_lin=1.8, sigma_ang=3.50),  # Mode 2: Active Pivot / Turn
-    ]
-
-    H = np.zeros((3, 6), dtype=np.float64)
-    H[0, 0] = 1.0
-    H[1, 1] = 1.0
-    H[2, 4] = 1.0
-    # Sharpened pelvis position noise (2.5mm) trims unnecessary visible-frame velocity variance
-    R_obs = np.diag([0.0025 ** 2, 0.0025 ** 2, 0.020 ** 2])
-    Pi = _make_markov_pi(dt, tau_stay_1=1.2, tau_stay_2=0.9)
-
-    vx0 = (pelvis_xyz[1, 0] - pelvis_xyz[0, 0]) / dt
-    vz0 = (pelvis_xyz[1, 2] - pelvis_xyz[0, 2]) / dt
-    w0 = (yaw_obs[1] - yaw_obs[0]) / dt
-    x0 = np.array([pelvis_xyz[0, 0], pelvis_xyz[0, 2], vx0, vz0, yaw_obs[0], w0], dtype=np.float64)
-    P0 = np.diag([0.0025 ** 2, 0.0025 ** 2, 0.12 ** 2, 0.12 ** 2, 0.020 ** 2, 0.25 ** 2])
-
-    x_m = [x0.copy(), x0.copy()]
-    P_m = [P0.copy(), P0.copy()]
-    mu = np.array([0.85, 0.15], dtype=np.float64)
-
-    # Parallel 1D vertical (y, vy) Kalman filter
-    Fy = np.array([[1.0, dt], [0.0, 1.0]], dtype=np.float64)
-    Qy = (1.5 ** 2) * np.array([[(dt ** 4) / 4.0, (dt ** 3) / 2.0], [(dt ** 3) / 2.0, dt ** 2]])
-    Ry = 0.0025 ** 2
-    xy = np.array([pelvis_xyz[0, 1], (pelvis_xyz[1, 1] - pelvis_xyz[0, 1]) / dt], dtype=np.float64)
-    Py = np.diag([Ry, 0.08 ** 2])
-
-    state_out = np.zeros((T, 6), dtype=np.float64)
-    cov_out = np.zeros((T, 6, 6), dtype=np.float64)
-    turn_prob = np.zeros(T, dtype=np.float64)
-    pos_3d = np.zeros((T, 3), dtype=np.float64)
-    vel_3d = np.zeros((T, 3), dtype=np.float64)
-    y_cov_out = np.zeros((T, 2, 2), dtype=np.float64)
-
-    state_out[0] = x0
-    cov_out[0] = P0
-    turn_prob[0] = mu[1]
-    pos_3d[0] = pelvis_xyz[0]
-    vel_3d[0] = [vx0, xy[1], vz0]
-    y_cov_out[0] = Py
-
-    I6 = np.eye(6, dtype=np.float64)
-
-    for t in range(1, T):
-        # 1. IMM Interaction (Mixing)
-        c_bar = np.maximum(mu @ Pi, 1e-8)
-        mu_mix = (mu[:, None] * Pi) / c_bar[None, :]
-
-        x_mix = []
-        P_mix = []
-        for j in range(2):
-            xj = mu_mix[0, j] * x_m[0] + mu_mix[1, j] * x_m[1]
-            Pj = np.zeros((6, 6), dtype=np.float64)
-            for i in range(2):
-                dx = x_m[i] - xj
-                Pj += mu_mix[i, j] * (P_m[i] + np.outer(dx, dx))
-            x_mix.append(xj)
-            P_mix.append(_sym_pd(Pj))
-
-        # 2. Mode-Conditioned Prediction & Measurement Update
-        z_t = np.array([pelvis_xyz[t, 0], pelvis_xyz[t, 2], yaw_obs[t]], dtype=np.float64)
-        log_liks = np.zeros(2, dtype=np.float64)
-        x_post = []
-        P_post = []
-
-        for j in range(2):
-            if j == 0:
-                x_pred = F_cv @ x_mix[j]
-                F_j = F_cv
-            else:
-                x_pred, F_j = _ct_predict_and_jacobian(x_mix[j], dt)
-
-            P_pred = _sym_pd(F_j @ P_mix[j] @ F_j.T + Q_modes[j])
-            innov = z_t - H @ x_pred
-            S_j = _sym_pd(H @ P_pred @ H.T + R_obs)
-            log_liks[j] = _log_mvn_pdf(innov, S_j)
-
-            K_j = P_pred @ H.T @ np.linalg.inv(S_j)
-            x_upd = x_pred + K_j @ innov
-            I_KH = I6 - K_j @ H
-            P_upd = _sym_pd(I_KH @ P_pred @ I_KH.T + K_j @ R_obs @ K_j.T)
-            x_post.append(x_upd)
-            P_post.append(P_upd)
-
-        # 3. Mode Probability Update
-        log_post = np.log(c_bar) + log_liks
-        log_post -= np.max(log_post)
-        mu_new = np.exp(log_post)
-        mu_new /= np.sum(mu_new)
-        mu = np.clip(mu_new, 1e-3, 1.0 - 1e-3)
-        mu /= np.sum(mu)
-
-        x_m, P_m = x_post, P_post
-
-        # 4. Moment-Matched Combination
-        x_comb = mu[0] * x_m[0] + mu[1] * x_m[1]
-        P_comb = np.zeros((6, 6), dtype=np.float64)
-        for i in range(2):
-            dx = x_m[i] - x_comb
-            P_comb += mu[i] * (P_m[i] + np.outer(dx, dx))
-        P_comb = _sym_pd(P_comb)
-
-        # Vertical y update
-        xy = Fy @ xy
-        Py = Fy @ Py @ Fy.T + Qy
-        sy = Py[0, 0] + Ry
-        ky = Py[:, 0] / sy
-        xy = xy + ky * (pelvis_xyz[t, 1] - xy[0])
-        Py = _sym_pd((np.eye(2) - np.outer(ky, np.array([1.0, 0.0]))) @ Py)
-
-        state_out[t] = x_comb
-        cov_out[t] = P_comb
-        turn_prob[t] = mu[1]
-        pos_3d[t] = [x_comb[0], xy[0], x_comb[1]]
-        vel_3d[t] = [x_comb[2], xy[1], x_comb[3]]
-        y_cov_out[t] = Py
-
-    return {
-        "state_xz_yaw": state_out,
-        "cov_xz_yaw": cov_out,
-        "y_cov": y_cov_out,
-        "pos_3d": pos_3d,
-        "vel_3d": vel_3d,
-        "yaw": state_out[:, 4],
-        "yaw_rate": state_out[:, 5],
-        "turn_prob": turn_prob,
-    }
-
-
-# =====================================================================
-# 3. PELVIS-LOCAL ARTICULATED 2-MODE IMM + THREE-TIER ANTI-SWAP GATE
-# =====================================================================
 def _cv_transition_3d(dt: float) -> np.ndarray:
     """Undamped 6x6 Constant-Velocity transition for zero phase lag on visible frames."""
     F = np.eye(6, dtype=np.float64)
@@ -320,205 +203,584 @@ def _dwna_q_3d(dt: float, sigma_acc: float) -> np.ndarray:
     return q
 
 
-def _run_local_joint_imm(
-    u_obs: np.ndarray,
-    conf: np.ndarray,
-    u_parent: np.ndarray,
-    u_contra_obs: np.ndarray,
-    bone_len_ref: float,
-    side_sign: float,
-    fps: float,
-    sigma_meas: float = 0.0035,
-    gamma_conf: float = 4.0,
-    conf_thresh: float = 0.35,
-    maha_gate_chi2: float = 13.82,
-    bone_tol_rel: float = 0.22,
-    contra_min_dist: float = 0.095,
-) -> dict:
+def _build_pelvis_q(dt: float, sigma_lin: float, sigma_ang: float) -> np.ndarray:
+    q = np.zeros((6, 6), dtype=np.float64)
+    q_pos = (sigma_lin ** 2) * np.array([
+        [(dt ** 4) / 4.0, (dt ** 3) / 2.0],
+        [(dt ** 3) / 2.0, dt ** 2],
+    ])
+    q_ang = (sigma_ang ** 2) * np.array([
+        [(dt ** 4) / 4.0, (dt ** 3) / 2.0],
+        [(dt ** 3) / 2.0, dt ** 2],
+    ])
+    for pos_i, vel_i in [(0, 2), (1, 3)]:
+        q[pos_i, pos_i], q[pos_i, vel_i] = q_pos[0, 0], q_pos[0, 1]
+        q[vel_i, pos_i], q[vel_i, vel_i] = q_pos[1, 0], q_pos[1, 1]
+    q[4, 4], q[4, 5] = q_ang[0, 0], q_ang[0, 1]
+    q[5, 4], q[5, 5] = q_ang[1, 0], q_ang[1, 1]
+    return q
+
+
+def _raw_pelvis_yaw_frame(joints_t: np.ndarray) -> float:
+    """Single-frame raw pelvis yaw angle in (-pi, pi] from hip axis."""
+    hip_x = float(joints_t[J_L_HIP, 0] - joints_t[J_R_HIP, 0])
+    hip_z = float(joints_t[J_L_HIP, 2] - joints_t[J_R_HIP, 2])
+    return float(np.arctan2(-hip_z, hip_x))
+
+
+# =====================================================================
+# 2. TRUE FRAME-BY-FRAME ONLINE CAUSAL TURN-IMM TRACKER
+# =====================================================================
+class TurnIMMOnlineTracker:
     """
-    Single-joint 2-Mode IMM in pelvis-local 3D coordinates [u_lat, u_y, u_fwd, v_lat, v_y, v_fwd]:
-      - Mode 1 (Stance / Hold): moderate agility (sigma_a=3.0 m/s^2), fast coast damping (tau=0.14s)
-      - Mode 2 (Active Swing):  high agility (sigma_a=11.0 m/s^2), slow coast damping (tau=0.35s)
+    Strictly causal frame-by-frame 2-Mode Turn-Aware IMM tracker across all 22 SMPL joints.
+    Guarantees bit-exact causality: outputs at frame t depend strictly on frames 0..t.
     """
-    T = len(u_obs)
-    dt = 1.0 / fps
 
-    F_cv = _cv_transition_3d(dt)
-    Q_modes = [
-        _dwna_q_3d(dt, sigma_acc=3.0),
-        _dwna_q_3d(dt, sigma_acc=11.0),
-    ]
-    coast_decays = [float(np.exp(-dt / 0.14)), float(np.exp(-dt / 0.35))]
-    D_coast = [np.diag([1.0, 1.0, 1.0, d, d, d]) for d in coast_decays]
+    def __init__(
+        self,
+        fps: float = 100.0,
+        sigma_meas: float = 0.0035,
+        conf_thresh: float = 0.35,
+        gamma_conf: float = 4.0,
+        maha_gate_chi2: float = 13.82,
+        bone_tol_rel: float = 0.22,
+        contra_min_dist: float = 0.095,
+        sigma_lin_pelvis: float = 2.5,
+        sigma_acc_upper: float = 3.0,
+        ramp_amp: float = 2.5,
+        # Ablation toggles (all True / standard in full Turn-IMM)
+        use_turn_pelvis: bool = True,
+        use_tier2: bool = True,
+        use_maha: bool = True,
+        use_reacq_ramp: bool = True,
+        use_bone_arc: bool = True,
+        single_mode_limb: bool = False,
+    ) -> None:
+        self.fps = float(fps)
+        self.dt = 1.0 / self.fps
+        self.sigma_meas = float(sigma_meas)
+        self.conf_thresh = float(conf_thresh)
+        self.gamma_conf = float(gamma_conf)
+        self.maha_gate_chi2 = float(maha_gate_chi2)
+        self.bone_tol_rel = float(bone_tol_rel)
+        self.contra_min_dist = float(contra_min_dist)
+        self.ramp_amp = float(ramp_amp) if use_reacq_ramp else 0.0
 
-    H = np.zeros((3, 6), dtype=np.float64)
-    H[0, 0] = H[1, 1] = H[2, 2] = 1.0
-    I6 = np.eye(6, dtype=np.float64)
-    I3 = np.eye(3, dtype=np.float64)
-    Pi = _make_markov_pi(dt, tau_stay_1=0.40, tau_stay_2=0.40)
+        self.use_turn_pelvis = bool(use_turn_pelvis)
+        self.use_tier2 = bool(use_tier2)
+        self.use_maha = bool(use_maha)
+        self.use_reacq_ramp = bool(use_reacq_ramp)
+        self.use_bone_arc = bool(use_bone_arc)
+        self.single_mode_limb = bool(single_mode_limb)
 
-    v0 = (u_obs[1] - u_obs[0]) / dt
-    x0 = np.concatenate([u_obs[0], v0]).astype(np.float64)
-    P0 = np.diag([sigma_meas ** 2] * 3 + [0.15 ** 2] * 3)
+        dt = self.dt
+        self.I6 = np.eye(6, dtype=np.float64)
+        self.I3 = np.eye(3, dtype=np.float64)
+        self.I2 = np.eye(2, dtype=np.float64)
 
-    x_m = [x0.copy(), x0.copy()]
-    P_m = [P0.copy(), P0.copy()]
-    mu = np.array([0.5, 0.5], dtype=np.float64)
+        # --- Stage 1: Global Pelvis IMM constants ---
+        self.sigma_p = max(0.0025, 0.8 * self.sigma_meas)
+        self.sigma_yaw = max(0.020, np.sqrt(2.0) * self.sigma_meas / 0.18)
 
-    mean_out = np.zeros((T, 6), dtype=np.float64)
-    cov_out = np.zeros((T, 6, 6), dtype=np.float64)
-    gated_out = np.zeros(T, dtype=bool)
-    maha_out = np.zeros(T, dtype=np.float64)
-
-    mean_out[0] = x0
-    cov_out[0] = P0
-
-    occ_streak = 0
-    reacq_step = 999
-    reacq_len = max(int(0.06 * fps), 3)
-    consistent_valid_streak = 0
-    prev_anat_obs = u_obs[0].copy()
-
-    for t in range(1, T):
-        # 1. IMM Mixing
-        c_bar = np.maximum(mu @ Pi, 1e-8)
-        mu_mix = (mu[:, None] * Pi) / c_bar[None, :]
-
-        x_mix = []
-        P_mix = []
-        for j in range(2):
-            xj = mu_mix[0, j] * x_m[0] + mu_mix[1, j] * x_m[1]
-            Pj = np.zeros((6, 6), dtype=np.float64)
-            for i in range(2):
-                dx = x_m[i] - xj
-                Pj += mu_mix[i, j] * (P_m[i] + np.outer(dx, dx))
-            x_mix.append(xj)
-            P_mix.append(_sym_pd(Pj))
-
-        # 2. Mode-Conditioned Undamped CV Prediction (near-zero visible phase lag)
-        x_pred_m = []
-        P_pred_m = []
-        for j in range(2):
-            xp = F_cv @ x_mix[j]
-            Pp = _sym_pd(F_cv @ P_mix[j] @ F_cv.T + Q_modes[j])
-            x_pred_m.append(xp)
-            P_pred_m.append(Pp)
-
-        x_pred_comb = c_bar[0] * x_pred_m[0] + c_bar[1] * x_pred_m[1]
-        P_pred_comb = np.zeros((6, 6), dtype=np.float64)
-        for j in range(2):
-            dx = x_pred_m[j] - x_pred_comb
-            P_pred_comb += c_bar[j] * (P_pred_m[j] + np.outer(dx, dx))
-        P_pred_comb = _sym_pd(P_pred_comb)
-
-        # 3. Three-Tier Anti-Swap Gate
-        z_t = u_obs[t]
-        c_t = float(np.clip(conf[t], 0.0, 1.0))
-
-        tier1_fail = c_t < conf_thresh
-
-        obs_bone = float(np.linalg.norm(z_t - u_parent[t]))
-        bone_rel_err = abs(obs_bone - bone_len_ref) / max(bone_len_ref, 0.05)
-        contra_dist = float(np.linalg.norm(z_t - u_contra_obs[t]))
-        medial_cross = (side_sign * z_t[0]) < -0.015
-        tier2_fail = (
-            (bone_rel_err > bone_tol_rel)
-            or (c_t < 0.85 and (contra_dist < contra_min_dist or medial_cross))
-        )
-
-        if (not tier1_fail) and (not tier2_fail) and (c_t >= 0.85):
-            step_jump = float(np.linalg.norm(z_t - prev_anat_obs))
-            if step_jump < 0.08:
-                consistent_valid_streak += 1
-            else:
-                consistent_valid_streak = 1
-            prev_anat_obs = z_t.copy()
+        tau_w = 0.12
+        e_w = float(np.exp(-dt / tau_w))
+        self.F_pelvis_cv = np.eye(6, dtype=np.float64)
+        self.F_pelvis_cv[0, 2] = dt
+        self.F_pelvis_cv[1, 3] = dt
+        if self.use_turn_pelvis:
+            self.F_pelvis_cv[4, 5] = tau_w * (1.0 - e_w)
+            self.F_pelvis_cv[5, 5] = e_w
+            self.Q_pelvis = [
+                _build_pelvis_q(dt, sigma_lin=sigma_lin_pelvis, sigma_ang=0.25),
+                _build_pelvis_q(dt, sigma_lin=sigma_lin_pelvis, sigma_ang=3.50),
+            ]
         else:
-            consistent_valid_streak = 0
+            self.F_pelvis_cv[4, 5] = dt
+            self.Q_pelvis = [_build_pelvis_q(dt, sigma_lin=sigma_lin_pelvis, sigma_ang=1.50)]
 
-        r_dyn = (sigma_meas ** 2) * float(np.exp(gamma_conf * (1.0 - c_t)))
-        S_gate = _sym_pd(P_pred_comb[:3, :3] + r_dyn * I3)
-        innov_gate = z_t - x_pred_comb[:3]
-        d_maha_sq = float(innov_gate @ np.linalg.solve(S_gate, innov_gate))
-        maha_out[t] = d_maha_sq
+        self.H_pelvis = np.zeros((3, 6), dtype=np.float64)
+        self.H_pelvis[0, 0] = self.H_pelvis[1, 1] = self.H_pelvis[2, 4] = 1.0
+        self.R_pelvis = np.diag([self.sigma_p ** 2, self.sigma_p ** 2, self.sigma_yaw ** 2])
+        self.Pi_pelvis = _make_markov_pi(dt, tau_stay_1=1.2, tau_stay_2=0.9)
 
-        reacq_unlock = (consistent_valid_streak >= 4) and (c_t >= 0.85) and (not tier2_fail)
-        is_gated = tier1_fail or tier2_fail or ((d_maha_sq > maha_gate_chi2) and not reacq_unlock)
+        self.Fy = np.array([[1.0, dt], [0.0, 1.0]], dtype=np.float64)
+        self.Qy = (2.0 ** 2) * np.array([
+            [(dt ** 4) / 4.0, (dt ** 3) / 2.0],
+            [(dt ** 3) / 2.0, dt ** 2],
+        ])
+        self.Ry = self.sigma_p ** 2
 
-        if is_gated:
-            occ_streak += 1
-            gated_out[t] = True
+        # --- Upper-Body & Hip (15 joints) vectorized pelvis-local CV Kalman constants ---
+        self.qu11 = (sigma_acc_upper ** 2) * (dt ** 4) / 4.0
+        self.qu12 = (sigma_acc_upper ** 2) * (dt ** 3) / 2.0
+        self.qu22 = (sigma_acc_upper ** 2) * (dt ** 2)
+        self.ru = self.sigma_meas ** 2
 
-            mu = np.clip(c_bar, 1e-3, 1.0 - 1e-3)
-            mu /= np.sum(mu)
+        # --- Stage 2: Lower-Limb IMM constants ---
+        self.F_limb = _cv_transition_3d(dt)
+        if self.single_mode_limb:
+            self.Q_limb = [_dwna_q_3d(dt, 7.0), _dwna_q_3d(dt, 7.0)]
+            d_single = float(np.exp(-dt / 0.24))
+            self.D_coast = [np.diag([1.0, 1.0, 1.0, d_single, d_single, d_single])] * 2
+        else:
+            self.Q_limb = [_dwna_q_3d(dt, 3.0), _dwna_q_3d(dt, 11.0)]
+            self.D_coast = [
+                np.diag([1.0, 1.0, 1.0, float(np.exp(-dt / tau)), float(np.exp(-dt / tau)), float(np.exp(-dt / tau))])
+                for tau in (0.14, 0.35)
+            ]
+        self.H_limb = np.zeros((3, 6), dtype=np.float64)
+        self.H_limb[0, 0] = self.H_limb[1, 1] = self.H_limb[2, 2] = 1.0
+        self.Pi_limb = _make_markov_pi(dt, tau_stay_1=0.40, tau_stay_2=0.40)
+        self.reacq_len = max(int(0.06 * self.fps), 3)
 
+        # Ordered list of (parent, child, contra, side_sign) for lower limbs
+        self._limb_specs = [
+            (jp, jc, CONTRALATERAL_PAIR[jc], side_sign)
+            for chain, side_sign in ((LEFT_CHAIN, 1.0), (RIGHT_CHAIN, -1.0))
+            for jp, jc in chain
+        ]
+
+        # Dynamic state (initialized cleanly on frame t = 0)
+        self.initialized = False
+        self.step_count = 0
+        self.prev_raw_yaw = 0.0
+        self.unwrapped_yaw = 0.0
+
+        # Causal online floor_y (bounded sorted list of stance foot heights) & l_pend accumulator
+        self._stance_heights_sorted: list[float] = []
+        self._stance_ring: list[float] = []
+        self._stance_cap = 300
+        self._com_h_sum = 0.0
+
+    def _init_first_frame(self, joints_t: np.ndarray, conf_t: np.ndarray) -> dict:
+        self.initialized = True
+        self.step_count = 1
+
+        raw_yaw = _raw_pelvis_yaw_frame(joints_t)
+        self.prev_raw_yaw = raw_yaw
+        self.unwrapped_yaw = raw_yaw
+
+        p0 = joints_t[J_PELVIS]
+        x0_p = np.array([p0[0], p0[2], 0.0, 0.0, raw_yaw, 0.0], dtype=np.float64)
+        P0_p = np.diag([
+            self.sigma_p ** 2, self.sigma_p ** 2,
+            0.5 ** 2, 0.5 ** 2,
+            self.sigma_yaw ** 2, 1.0 ** 2,
+        ])
+        if self.use_turn_pelvis:
+            self.xp_m = [x0_p.copy(), x0_p.copy()]
+            self.Pp_m = [P0_p.copy(), P0_p.copy()]
+            self.mu_p = np.array([0.85, 0.15], dtype=np.float64)
+        else:
+            self.xp_m = [x0_p.copy()]
+            self.Pp_m = [P0_p.copy()]
+            self.mu_p = np.array([1.0], dtype=np.float64)
+
+        self.xy = np.array([p0[1], 0.0], dtype=np.float64)
+        self.Py = np.diag([self.Ry, 0.3 ** 2])
+
+        Rt = rot_y_from_yaw(raw_yaw)
+        u_obs = (joints_t - p0[None, :]) @ Rt
+
+        # Upper-body & hip state (15, 3)
+        self.up_pos = u_obs[UPPER_JOINTS].copy()
+        self.up_vel = np.zeros_like(self.up_pos)
+        self.up_p11 = np.full_like(self.up_pos, self.ru)
+        self.up_p12 = np.zeros_like(self.up_pos)
+        self.up_p22 = np.full_like(self.up_pos, 0.25)
+
+        # Lower-limb state dict per joint
+        self.limb_state = {}
+        for jp, jc, _, _ in self._limb_specs:
+            xj0 = np.concatenate([u_obs[jc], np.zeros(3)]).astype(np.float64)
+            Pj0 = np.diag([self.sigma_meas ** 2] * 3 + [0.5 ** 2] * 3)
+            bl0 = float(np.linalg.norm(u_obs[jc] - u_obs[jp]))
+            self.limb_state[jc] = {
+                "x_m": [xj0.copy(), xj0.copy()],
+                "P_m": [Pj0.copy(), Pj0.copy()],
+                "mu": np.array([0.5, 0.5], dtype=np.float64),
+                "bone_len": max(bl0, 0.05),
+                "bone_n": 1,
+                "occ_streak": 0,
+                "reacq_step": 999,
+                "valid_streak": 0,
+                "prev_anat_obs": u_obs[jc].copy(),
+            }
+
+        rec_pos = joints_t.copy()
+        rec_vel = np.zeros((22, 3), dtype=np.float64)
+        local_means = np.zeros((22, 6), dtype=np.float64)
+        local_means[:, :3] = u_obs
+        local_covs = np.zeros((22, 6, 6), dtype=np.float64)
+        for j in range(22):
+            local_covs[j] = np.diag([self.sigma_meas ** 2] * 3 + [0.25] * 3)
+
+        fy0 = float(min(rec_pos[J_L_FOOT, 1], rec_pos[J_R_FOOT, 1]))
+        self._push_stance_height(fy0)
+        com_y0 = float(DE_LEVA_JOINT_WEIGHTS @ rec_pos[:, 1])
+        self._com_h_sum = com_y0 - fy0
+        lp0 = float(np.clip(self._com_h_sum, 0.70, 1.15))
+
+        return {
+            "rec_pos": rec_pos,
+            "rec_vel": rec_vel,
+            "pelvis_state": x0_p,
+            "pelvis_cov": P0_p,
+            "pelvis_y_cov": self.Py.copy(),
+            "pelvis_pos": p0.copy(),
+            "pelvis_vel": np.zeros(3, dtype=np.float64),
+            "yaw": raw_yaw,
+            "yaw_rate": 0.0,
+            "turn_prob": float(self.mu_p[1]) if self.use_turn_pelvis else 0.0,
+            "local_means": local_means,
+            "local_covs": local_covs,
+            "gated": np.zeros(22, dtype=bool),
+            "maha_sq": np.zeros(22, dtype=np.float64),
+            "floor_y": fy0,
+            "l_pend": lp0,
+        }
+
+    def _push_stance_height(self, h: float) -> None:
+        bisect.insort(self._stance_heights_sorted, h)
+        self._stance_ring.append(h)
+        if len(self._stance_ring) > self._stance_cap:
+            old = self._stance_ring.pop(0)
+            idx = bisect.bisect_left(self._stance_heights_sorted, old)
+            if idx < len(self._stance_heights_sorted):
+                self._stance_heights_sorted.pop(idx)
+
+    def _current_floor_y(self, fallback_y: float) -> float:
+        n = len(self._stance_heights_sorted)
+        if n == 0:
+            return fallback_y
+        if n < 5:
+            return self._stance_heights_sorted[0]
+        return self._stance_heights_sorted[int(0.05 * (n - 1))]
+
+    def step(self, joints_t: np.ndarray, conf_t: np.ndarray) -> dict:
+        """Process a single incoming frame (22, 3) + conf (22,) strictly causally."""
+        if not self.initialized:
+            return self._init_first_frame(joints_t, conf_t)
+
+        self.step_count += 1
+        dt = self.dt
+
+        # 1. Causal yaw unwrapping
+        raw_yaw = _raw_pelvis_yaw_frame(joints_t)
+        dyaw = ((raw_yaw - self.prev_raw_yaw + np.pi) % (2.0 * np.pi)) - np.pi
+        self.unwrapped_yaw += dyaw
+        self.prev_raw_yaw = raw_yaw
+        yaw_obs_t = self.unwrapped_yaw
+
+        # 2. Stage 1: Global Pelvis Update
+        z_p = np.array([joints_t[J_PELVIS, 0], joints_t[J_PELVIS, 2], yaw_obs_t], dtype=np.float64)
+        if self.use_turn_pelvis:
+            c_bar = np.maximum(self.mu_p @ self.Pi_pelvis, 1e-8)
+            mu_mix = (self.mu_p[:, None] * self.Pi_pelvis) / c_bar[None, :]
+            x_mix, P_mix = [], []
             for j in range(2):
-                xp = D_coast[j] @ x_pred_m[j]
-                Pp = D_coast[j] @ P_pred_m[j] @ D_coast[j].T
+                m0j, m1j = float(mu_mix[0, j]), float(mu_mix[1, j])
+                xj = m0j * self.xp_m[0] + m1j * self.xp_m[1]
+                dx0 = self.xp_m[0] - xj
+                dx1 = self.xp_m[1] - xj
+                Pj = m0j * (self.Pp_m[0] + dx0[:, None] * dx0[None, :]) + m1j * (self.Pp_m[1] + dx1[:, None] * dx1[None, :])
+                x_mix.append(xj)
+                P_mix.append(_sym_pd(Pj))
 
-                rel = xp[:3] - u_parent[t]
-                dist_p = float(np.linalg.norm(rel))
-                if dist_p > 1e-4:
-                    u_dir = rel / dist_p
-                    target_dist = 0.15 * dist_p + 0.85 * bone_len_ref
-                    xp[:3] = u_parent[t] + u_dir * target_dist
-                    v_rad = float(np.dot(xp[3:], u_dir))
-                    xp[3:] -= 0.75 * v_rad * u_dir
-
-                x_m[j] = xp
-                np.clip(Pp, -1.0, 1.0, out=Pp)
-                P_m[j] = _sym_pd(Pp)
-        else:
-            if occ_streak > 0:
-                reacq_step = 0
-                occ_streak = 0
-
-            if reacq_step < reacq_len:
-                ramp_mult = 1.0 + 8.0 * float(np.exp(-0.75 * reacq_step))
-                reacq_step += 1
-            else:
-                ramp_mult = 1.0
-
-            R_t = (r_dyn * ramp_mult) * I3
             log_liks = np.zeros(2, dtype=np.float64)
-
+            x_post, P_post = [], []
             for j in range(2):
-                innov_j = z_t - H @ x_pred_m[j]
-                S_j = _sym_pd(H @ P_pred_m[j] @ H.T + R_t)
-                log_liks[j] = _log_mvn_pdf(innov_j, S_j)
-
-                K_j = P_pred_m[j] @ H.T @ np.linalg.inv(S_j)
-                x_m[j] = x_pred_m[j] + K_j @ innov_j
-                I_KH = I6 - K_j @ H
-                P_m[j] = _sym_pd(I_KH @ P_pred_m[j] @ I_KH.T + K_j @ R_t @ K_j.T)
+                if j == 0:
+                    x_pred = self.F_pelvis_cv @ x_mix[j]
+                    F_j = self.F_pelvis_cv
+                else:
+                    x_pred, F_j = _ct_predict_and_jacobian(x_mix[j], dt)
+                P_pred = F_j @ P_mix[j] @ F_j.T + self.Q_pelvis[j]
+                innov = z_p - np.array([x_pred[0], x_pred[1], x_pred[4]])
+                PHt = P_pred[:, (0, 1, 4)]
+                S_j = PHt[(0, 1, 4), :] + self.R_pelvis
+                ll_j, S_inv, _ = _log_mvn_3d_and_inv(innov, S_j)
+                log_liks[j] = ll_j
+                K_j = PHt @ S_inv
+                x_post.append(x_pred + K_j @ innov)
+                I_KH = self.I6 - K_j @ self.H_pelvis
+                P_post.append(_sym_pd(I_KH @ P_pred @ I_KH.T + K_j @ self.R_pelvis @ K_j.T))
 
             log_post = np.log(c_bar) + log_liks
             log_post -= np.max(log_post)
             mu_new = np.exp(log_post)
             mu_new /= np.sum(mu_new)
-            mu = np.clip(mu_new, 1e-3, 1.0 - 1e-3)
-            mu /= np.sum(mu)
+            self.mu_p = np.clip(mu_new, 1e-3, 1.0 - 1e-3)
+            self.mu_p /= np.sum(self.mu_p)
+            self.xp_m, self.Pp_m = x_post, P_post
 
-        # 4. Moment-Matched Combination
-        x_comb = mu[0] * x_m[0] + mu[1] * x_m[1]
-        P_comb = np.zeros((6, 6), dtype=np.float64)
-        for j in range(2):
-            dx = x_m[j] - x_comb
-            P_comb += mu[j] * (P_m[j] + np.outer(dx, dx))
+            m0, m1 = float(self.mu_p[0]), float(self.mu_p[1])
+            x_p_comb = m0 * self.xp_m[0] + m1 * self.xp_m[1]
+            dx0 = self.xp_m[0] - x_p_comb
+            dx1 = self.xp_m[1] - x_p_comb
+            P_p_comb = _sym_pd(m0 * (self.Pp_m[0] + dx0[:, None] * dx0[None, :]) + m1 * (self.Pp_m[1] + dx1[:, None] * dx1[None, :]))
+            turn_prob_t = m1
+        else:
+            x_pred = self.F_pelvis_cv @ self.xp_m[0]
+            P_pred = self.F_pelvis_cv @ self.Pp_m[0] @ self.F_pelvis_cv.T + self.Q_pelvis[0]
+            innov = z_p - np.array([x_pred[0], x_pred[1], x_pred[4]])
+            PHt = P_pred[:, (0, 1, 4)]
+            S_j = PHt[(0, 1, 4), :] + self.R_pelvis
+            S_inv, _ = _inv_det_3x3_sym(S_j)
+            K_j = PHt @ S_inv
+            x_p_comb = x_pred + K_j @ innov
+            I_KH = self.I6 - K_j @ self.H_pelvis
+            P_p_comb = _sym_pd(I_KH @ P_pred @ I_KH.T + K_j @ self.R_pelvis @ K_j.T)
+            self.xp_m[0], self.Pp_m[0] = x_p_comb, P_p_comb
+            turn_prob_t = 0.0
 
-        mean_out[t] = x_comb
-        cov_out[t] = _sym_pd(P_comb)
+        # Vertical pelvis y update
+        self.xy = self.Fy @ self.xy
+        self.Py = self.Fy @ self.Py @ self.Fy.T + self.Qy
+        ky = self.Py[:, 0] / (self.Py[0, 0] + self.Ry)
+        self.xy = self.xy + ky * (joints_t[J_PELVIS, 1] - self.xy[0])
+        self.Py = _sym_pd(self.Py - ky[:, None] * self.Py[0:1, :])
 
-    return {
-        "local_mean": mean_out,
-        "local_cov": cov_out,
-        "gated": gated_out,
-        "maha_sq": maha_out,
-    }
+        p_pos_t = np.array([x_p_comb[0], self.xy[0], x_p_comb[1]], dtype=np.float64)
+        p_vel_t = np.array([x_p_comb[2], self.xy[1], x_p_comb[3]], dtype=np.float64)
+        psi_t = float(x_p_comb[4])
+        omega_t = float(x_p_comb[5])
+
+        Rt = rot_y_from_yaw(psi_t)
+        dRt = drot_y_dyaw(psi_t)
+        u_obs = (joints_t - p_pos_t[None, :]) @ Rt
+
+        rec_pos = np.zeros((22, 3), dtype=np.float64)
+        rec_vel = np.zeros((22, 3), dtype=np.float64)
+        local_means = np.zeros((22, 6), dtype=np.float64)
+        local_covs = np.zeros((22, 6, 6), dtype=np.float64)
+        gated = np.zeros(22, dtype=bool)
+        maha_sq = np.zeros(22, dtype=np.float64)
+
+        rec_pos[J_PELVIS] = p_pos_t
+        rec_vel[J_PELVIS] = p_vel_t
+
+        # 3. Vectorized causal CV-Kalman for all 15 upper-body & hip joints in pelvis-local frame
+        self.up_pos = self.up_pos + dt * self.up_vel
+        p11_new = self.up_p11 + 2.0 * dt * self.up_p12 + (dt ** 2) * self.up_p22 + self.qu11
+        p12_new = self.up_p12 + dt * self.up_p22 + self.qu12
+        p22_new = self.up_p22 + self.qu22
+
+        innov_u = u_obs[UPPER_JOINTS] - self.up_pos
+        s_u = p11_new + self.ru
+        k1 = p11_new / s_u
+        k2 = p12_new / s_u
+        self.up_pos = self.up_pos + k1 * innov_u
+        self.up_vel = self.up_vel + k2 * innov_u
+        self.up_p11 = (1.0 - k1) * p11_new
+        self.up_p12 = (1.0 - k1) * p12_new
+        self.up_p22 = np.maximum(p22_new - k2 * p12_new, 1e-9)
+
+        local_means[UPPER_JOINTS, :3] = self.up_pos
+        local_means[UPPER_JOINTS, 3:] = self.up_vel
+        rec_pos[UPPER_JOINTS] = p_pos_t[None, :] + self.up_pos @ Rt.T
+        rec_vel[UPPER_JOINTS] = (
+            p_vel_t[None, :]
+            + self.up_vel @ Rt.T
+            + omega_t * (self.up_pos @ dRt.T)
+        )
+        for d in range(3):
+            local_covs[UPPER_JOINTS, d, d] = self.up_p11[:, d]
+            local_covs[UPPER_JOINTS, d, d + 3] = self.up_p12[:, d]
+            local_covs[UPPER_JOINTS, d + 3, d] = self.up_p12[:, d]
+            local_covs[UPPER_JOINTS, d + 3, d + 3] = self.up_p22[:, d]
+
+        # 4. Stage 2: Lower-Limb Articulated 2-Mode IMM + Three-Tier Anti-Swap Gate
+        for jp, jc, j_contra, side_sign in self._limb_specs:
+            st = self.limb_state[jc]
+            u_par = local_means[jp, :3]
+            z_t = u_obs[jc]
+            u_con = u_obs[j_contra]
+            c_t = float(conf_t[jc])
+            if c_t < 0.0:
+                c_t = 0.0
+            elif c_t > 1.0:
+                c_t = 1.0
+
+            # IMM Mixing
+            c_bar = np.maximum(st["mu"] @ self.Pi_limb, 1e-8)
+            mu_mix = (st["mu"][:, None] * self.Pi_limb) / c_bar[None, :]
+            x0_s, x1_s = st["x_m"][0], st["x_m"][1]
+            P0_s, P1_s = st["P_m"][0], st["P_m"][1]
+
+            x_pred_m = []
+            P_pred_m = []
+            for j in range(2):
+                m0j, m1j = float(mu_mix[0, j]), float(mu_mix[1, j])
+                xj = m0j * x0_s + m1j * x1_s
+                dx0 = x0_s - xj
+                dx1 = x1_s - xj
+                Pj = m0j * (P0_s + dx0[:, None] * dx0[None, :]) + m1j * (P1_s + dx1[:, None] * dx1[None, :])
+                xp = self.F_limb @ xj
+                Pp = self.F_limb @ Pj @ self.F_limb.T + self.Q_limb[j]
+                x_pred_m.append(xp)
+                P_pred_m.append(Pp)
+
+            cb0, cb1 = float(c_bar[0]), float(c_bar[1])
+            x_pred_comb = cb0 * x_pred_m[0] + cb1 * x_pred_m[1]
+            dx0_p = x_pred_m[0][:3] - x_pred_comb[:3]
+            dx1_p = x_pred_m[1][:3] - x_pred_comb[:3]
+            P_pred_pos = (
+                cb0 * (P_pred_m[0][:3, :3] + dx0_p[:, None] * dx0_p[None, :])
+                + cb1 * (P_pred_m[1][:3, :3] + dx1_p[:, None] * dx1_p[None, :])
+            )
+
+            # Three-Tier Anti-Swap Gate
+            tier1_fail = c_t < self.conf_thresh
+
+            d_par = z_t - u_par
+            obs_bone = float(np.sqrt(d_par[0] * d_par[0] + d_par[1] * d_par[1] + d_par[2] * d_par[2]))
+            bone_len_ref = st["bone_len"]
+            bone_rel_err = abs(obs_bone - bone_len_ref) / max(bone_len_ref, 0.05)
+
+            if self.use_tier2:
+                d_con = z_t - u_con
+                contra_dist = float(np.sqrt(d_con[0] * d_con[0] + d_con[1] * d_con[1] + d_con[2] * d_con[2]))
+                medial_cross = (side_sign * float(z_t[0])) < -0.015
+                tier2_fail = (
+                    (bone_rel_err > self.bone_tol_rel)
+                    or (c_t < 0.85 and (contra_dist < self.contra_min_dist or medial_cross))
+                )
+            else:
+                tier2_fail = False
+
+            if (not tier1_fail) and (not tier2_fail) and (c_t >= 0.85):
+                dj = z_t - st["prev_anat_obs"]
+                step_jump = float(np.sqrt(dj[0] * dj[0] + dj[1] * dj[1] + dj[2] * dj[2]))
+                if step_jump < (0.08 + 3.0 * self.sigma_meas):
+                    st["valid_streak"] += 1
+                else:
+                    st["valid_streak"] = 1
+                st["prev_anat_obs"] = z_t.copy()
+            else:
+                st["valid_streak"] = 0
+
+            r_dyn = (self.sigma_meas ** 2) * float(np.exp(self.gamma_conf * (1.0 - c_t)))
+            if self.use_maha:
+                S_gate = P_pred_pos + r_dyn * self.I3
+                innov_gate = z_t - x_pred_comb[:3]
+                _, _, d_maha_sq = _log_mvn_3d_and_inv(innov_gate, S_gate)
+                maha_sq[jc] = d_maha_sq
+                reacq_unlock = (st["valid_streak"] >= 4) and (c_t >= 0.85) and (not tier2_fail)
+                maha_fail = (d_maha_sq > self.maha_gate_chi2) and (not reacq_unlock)
+            else:
+                maha_fail = False
+
+            if tier1_fail or tier2_fail or maha_fail:
+                st["occ_streak"] += 1
+                gated[jc] = True
+                mu = np.clip(c_bar, 1e-3, 1.0 - 1e-3)
+                mu /= np.sum(mu)
+                st["mu"] = mu
+
+                for j in range(2):
+                    xp = self.D_coast[j] @ x_pred_m[j]
+                    Pp = self.D_coast[j] @ P_pred_m[j] @ self.D_coast[j].T
+                    if self.use_bone_arc:
+                        rel = xp[:3] - u_par
+                        dist_p = float(np.sqrt(rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]))
+                        if dist_p > 1e-4:
+                            u_dir = rel / dist_p
+                            target_dist = 0.15 * dist_p + 0.85 * bone_len_ref
+                            xp[:3] = u_par + u_dir * target_dist
+                            v_rad = float(xp[3] * u_dir[0] + xp[4] * u_dir[1] + xp[5] * u_dir[2])
+                            xp[3:] -= 0.75 * v_rad * u_dir
+                    st["x_m"][j] = xp
+                    np.clip(Pp, -1.0, 1.0, out=Pp)
+                    st["P_m"][j] = _sym_pd(Pp)
+            else:
+                if c_t >= 0.85 and float(conf_t[jp]) >= 0.85 and bone_rel_err < 0.15:
+                    st["bone_n"] += 1
+                    alpha_b = max(1.0 / st["bone_n"], 0.02)
+                    st["bone_len"] = (1.0 - alpha_b) * bone_len_ref + alpha_b * obs_bone
+
+                if st["occ_streak"] > 0:
+                    st["reacq_step"] = 0
+                    st["occ_streak"] = 0
+
+                if self.ramp_amp > 0.0 and st["reacq_step"] < self.reacq_len:
+                    ramp_mult = 1.0 + self.ramp_amp * float(np.exp(-0.75 * st["reacq_step"]))
+                    st["reacq_step"] += 1
+                else:
+                    ramp_mult = 1.0
+
+                r_eff = r_dyn * ramp_mult
+                R_t = r_eff * self.I3
+                log_liks = np.zeros(2, dtype=np.float64)
+                for j in range(2):
+                    Pp_j = P_pred_m[j]
+                    innov_j = z_t - x_pred_m[j][:3]
+                    S_j = Pp_j[:3, :3] + R_t
+                    ll_j, S_inv, _ = _log_mvn_3d_and_inv(innov_j, S_j)
+                    log_liks[j] = ll_j
+                    K_j = Pp_j[:, :3] @ S_inv
+                    st["x_m"][j] = x_pred_m[j] + K_j @ innov_j
+                    I_KH = self.I6 - K_j @ self.H_limb
+                    st["P_m"][j] = _sym_pd(I_KH @ Pp_j @ I_KH.T + (K_j * r_eff) @ K_j.T)
+
+                log_post = np.log(c_bar) + log_liks
+                log_post -= np.max(log_post)
+                mu_new = np.exp(log_post)
+                mu_new /= np.sum(mu_new)
+                mu = np.clip(mu_new, 1e-3, 1.0 - 1e-3)
+                mu /= np.sum(mu)
+                st["mu"] = mu
+
+            # Moment-matched combination
+            m0, m1 = float(st["mu"][0]), float(st["mu"][1])
+            x_comb = m0 * st["x_m"][0] + m1 * st["x_m"][1]
+            dx0 = st["x_m"][0] - x_comb
+            dx1 = st["x_m"][1] - x_comb
+            P_comb = _sym_pd(m0 * (st["P_m"][0] + dx0[:, None] * dx0[None, :]) + m1 * (st["P_m"][1] + dx1[:, None] * dx1[None, :]))
+            local_means[jc] = x_comb
+            local_covs[jc] = P_comb
+
+            u_pos = x_comb[:3]
+            u_vel = x_comb[3:]
+            rec_pos[jc] = p_pos_t + Rt @ u_pos
+            rec_vel[jc] = p_vel_t + Rt @ u_vel + omega_t * (dRt @ u_pos)
+
+        # 5. Strictly causal 5th-percentile floor height & pendulum length update
+        if (not gated[J_L_FOOT]) and (not gated[J_R_FOOT]):
+            self._push_stance_height(float(min(rec_pos[J_L_FOOT, 1], rec_pos[J_R_FOOT, 1])))
+        elif not gated[J_L_FOOT]:
+            self._push_stance_height(float(rec_pos[J_L_FOOT, 1]))
+        elif not gated[J_R_FOOT]:
+            self._push_stance_height(float(rec_pos[J_R_FOOT, 1]))
+
+        fy_t = self._current_floor_y(float(min(rec_pos[J_L_FOOT, 1], rec_pos[J_R_FOOT, 1])))
+        com_y_t = float(DE_LEVA_JOINT_WEIGHTS @ rec_pos[:, 1])
+        self._com_h_sum += (com_y_t - fy_t)
+        lp_t = float(np.clip(self._com_h_sum / self.step_count, 0.70, 1.15))
+
+        return {
+            "rec_pos": rec_pos,
+            "rec_vel": rec_vel,
+            "pelvis_state": x_p_comb,
+            "pelvis_cov": P_p_comb,
+            "pelvis_y_cov": self.Py.copy(),
+            "pelvis_pos": p_pos_t,
+            "pelvis_vel": p_vel_t,
+            "yaw": psi_t,
+            "yaw_rate": omega_t,
+            "turn_prob": turn_prob_t,
+            "local_means": local_means,
+            "local_covs": local_covs,
+            "gated": gated,
+            "maha_sq": maha_sq,
+            "floor_y": fy_t,
+            "l_pend": lp_t,
+        }
 
 
 # =====================================================================
-# 4. FULL-BODY TURN-AWARE IMM ORCHESTRATOR
+# 3. SEQUENCE WRAPPER (Calls TurnIMMOnlineTracker Strictly Frame-by-Frame)
 # =====================================================================
 def reconstruct_turn_aware_imm(
     joints_obs: np.ndarray,
@@ -526,84 +788,227 @@ def reconstruct_turn_aware_imm(
     fps: float = 100.0,
     sigma_meas: float = 0.0035,
     conf_thresh: float = 0.35,
+    **tracker_kwargs,
 ) -> dict:
     """
-    Runs the full decoupled 2-Mode Turn-Aware IMM across a 22-joint SMPL sequence.
+    Runs the 100% strictly causal TurnIMMOnlineTracker frame-by-frame across a 22-joint sequence.
+    All ablation flags (use_turn_pelvis, use_tier2, use_maha, use_reacq_ramp, use_bone_arc,
+    single_mode_limb, ramp_amp, etc.) can be passed cleanly via tracker_kwargs.
     """
     T = len(joints_obs)
-    dt = 1.0 / fps
+    tracker = TurnIMMOnlineTracker(
+        fps=fps,
+        sigma_meas=sigma_meas,
+        conf_thresh=conf_thresh,
+        **tracker_kwargs,
+    )
 
-    yaw_obs, _ = compute_pelvis_heading(joints_obs)
-    pelvis_res = run_pelvis_turn_imm(joints_obs[:, J_PELVIS, :], yaw_obs, fps=fps)
-
-    p_pos = pelvis_res["pos_3d"]
-    p_vel = pelvis_res["vel_3d"]
-    psi = pelvis_res["yaw"]
-    omega = pelvis_res["yaw_rate"]
-
-    R_all = np.zeros((T, 3, 3), dtype=np.float64)
-    dR_all = np.zeros((T, 3, 3), dtype=np.float64)
-    u_obs_all = np.zeros((T, 22, 3), dtype=np.float64)
-    for t in range(T):
-        Rt = rot_y_from_yaw(psi[t])
-        R_all[t] = Rt
-        dR_all[t] = drot_y_dyaw(psi[t])
-        u_obs_all[t] = (joints_obs[t] - p_pos[t][None, :]) @ Rt
-
-    rec_pos = joints_obs.copy()
-    rec_vel = np.gradient(lowpass_butterworth(joints_obs, fps, 6.0), dt, axis=0)
-
+    rec_pos = np.zeros((T, 22, 3), dtype=np.float64)
+    rec_vel = np.zeros((T, 22, 3), dtype=np.float64)
+    p_state = np.zeros((T, 6), dtype=np.float64)
+    p_cov = np.zeros((T, 6, 6), dtype=np.float64)
+    p_y_cov = np.zeros((T, 2, 2), dtype=np.float64)
+    p_pos = np.zeros((T, 3), dtype=np.float64)
+    p_vel = np.zeros((T, 3), dtype=np.float64)
+    yaw_out = np.zeros(T, dtype=np.float64)
+    yaw_rate_out = np.zeros(T, dtype=np.float64)
+    turn_prob = np.zeros(T, dtype=np.float64)
     local_means = np.zeros((T, 22, 6), dtype=np.float64)
     local_covs = np.zeros((T, 22, 6, 6), dtype=np.float64)
-    local_means[:, :, :3] = u_obs_all
-    local_means[:, :, 3:] = np.gradient(lowpass_butterworth(u_obs_all, fps, 6.0), dt, axis=0)
-    for j in range(22):
-        local_covs[:, j] = np.diag([sigma_meas ** 2] * 3 + [0.025 ** 2] * 3)
-
     gated_mask = np.zeros((T, 22), dtype=bool)
     maha_scores = np.zeros((T, 22), dtype=np.float64)
+    floor_y_causal = np.zeros(T, dtype=np.float64)
+    l_pend_causal = np.zeros(T, dtype=np.float64)
 
-    def _calibrate_bone_len(j_p: int, j_c: int) -> float:
-        good = (conf_matrix[:, j_p] >= 0.85) & (conf_matrix[:, j_c] >= 0.85)
-        if np.sum(good) < 5:
-            good = np.ones(T, dtype=bool)
-        dists = np.linalg.norm(joints_obs[good, j_c] - joints_obs[good, j_p], axis=-1)
-        return float(np.median(dists))
+    for t in range(T):
+        ft = tracker.step(joints_obs[t], conf_matrix[t])
+        rec_pos[t] = ft["rec_pos"]
+        rec_vel[t] = ft["rec_vel"]
+        p_state[t] = ft["pelvis_state"]
+        p_cov[t] = ft["pelvis_cov"]
+        p_y_cov[t] = ft["pelvis_y_cov"]
+        p_pos[t] = ft["pelvis_pos"]
+        p_vel[t] = ft["pelvis_vel"]
+        yaw_out[t] = ft["yaw"]
+        yaw_rate_out[t] = ft["yaw_rate"]
+        turn_prob[t] = ft["turn_prob"]
+        local_means[t] = ft["local_means"]
+        local_covs[t] = ft["local_covs"]
+        gated_mask[t] = ft["gated"]
+        maha_scores[t] = ft["maha_sq"]
+        floor_y_causal[t] = ft["floor_y"]
+        l_pend_causal[t] = ft["l_pend"]
 
-    for chain, side_sign in ((LEFT_CHAIN, 1.0), (RIGHT_CHAIN, -1.0)):
-        for j_parent, j_child in chain:
-            bone_len = _calibrate_bone_len(j_parent, j_child)
-            j_contra = CONTRALATERAL_PAIR[j_child]
-
-            res_j = _run_local_joint_imm(
-                u_obs=u_obs_all[:, j_child, :],
-                conf=conf_matrix[:, j_child],
-                u_parent=local_means[:, j_parent, :3],
-                u_contra_obs=u_obs_all[:, j_contra, :],
-                bone_len_ref=bone_len,
-                side_sign=side_sign,
-                fps=fps,
-                sigma_meas=sigma_meas,
-                conf_thresh=conf_thresh,
-            )
-
-            local_means[:, j_child, :] = res_j["local_mean"]
-            local_covs[:, j_child, :, :] = res_j["local_cov"]
-            gated_mask[:, j_child] = res_j["gated"]
-            maha_scores[:, j_child] = res_j["maha_sq"]
-
-            u_pos = res_j["local_mean"][:, :3]
-            u_vel = res_j["local_mean"][:, 3:]
-            rec_pos[:, j_child, :] = p_pos + np.einsum("tij,tj->ti", R_all, u_pos)
-            rot_vel = omega[:, None] * np.einsum("tij,tj->ti", dR_all, u_pos)
-            rec_vel[:, j_child, :] = p_vel + np.einsum("tij,tj->ti", R_all, u_vel) + rot_vel
-
+    heading_xz = np.stack([np.sin(yaw_out), np.cos(yaw_out)], axis=-1)
     return {
         "rec_pos": rec_pos,
         "rec_vel": rec_vel,
-        "pelvis": pelvis_res,
+        "pelvis": {
+            "state_xz_yaw": p_state,
+            "cov_xz_yaw": p_cov,
+            "y_cov": p_y_cov,
+            "pos_3d": p_pos,
+            "vel_3d": p_vel,
+            "yaw": yaw_out,
+            "yaw_rate": yaw_rate_out,
+            "heading_xz": heading_xz,
+            "turn_prob": turn_prob,
+        },
         "local_means": local_means,
         "local_covs": local_covs,
         "gated_mask": gated_mask,
         "maha_scores": maha_scores,
+        "floor_y_causal": floor_y_causal,
+        "l_pend_causal": l_pend_causal,
+    }
+
+
+# =====================================================================
+# 4. STRICTLY CAUSAL WORLD-FRAME CV-KALMAN BASELINES (Ungated & Gated)
+# =====================================================================
+def reconstruct_world_cv_kalman_causal(
+    joints_obs: np.ndarray,
+    conf_matrix: np.ndarray,
+    fps: float = 100.0,
+    sigma_acc: float = 3.5,
+    sigma_meas: float = 0.0035,
+    conf_thresh: float = 0.35,
+    use_tier2_gate: bool = False,
+    coast_tau: float | None = None,
+) -> dict:
+    """
+    100% strictly causal World-Frame CV-Kalman across all 22 SMPL joints (zero filtfilt,
+    zero future peeking). Supports two fair baselines:
+      - use_tier2_gate=False, coast_tau=None: Standard Causal World-Frame CV-Kalman
+      - use_tier2_gate=True,  coast_tau=0.14: Strong Gated + Damped World-Frame CV-Kalman
+        (isolates the exact contribution of the pelvis-centered rotating frame + transport vel!)
+    """
+    T = len(joints_obs)
+    dt = 1.0 / fps
+    q11 = (sigma_acc ** 2) * (dt ** 4) / 4.0
+    q12 = (sigma_acc ** 2) * (dt ** 3) / 2.0
+    q22 = (sigma_acc ** 2) * (dt ** 2)
+    r_base = sigma_meas ** 2
+    decay = float(np.exp(-dt / coast_tau)) if coast_tau is not None else 1.0
+
+    parent_map = {jp_c[1]: jp_c[0] for jp_c in (LEFT_CHAIN + RIGHT_CHAIN)}
+    leg_order = [J_L_KNEE, J_R_KNEE, J_L_ANKLE, J_R_ANKLE, J_L_FOOT, J_R_FOOT]
+    non_leg = [j for j in range(22) if j not in leg_order]
+
+    rec_pos = np.zeros((T, 22, 3), dtype=np.float64)
+    rec_vel = np.zeros((T, 22, 3), dtype=np.float64)
+
+    # Non-leg joints (16 joints): vectorized strictly causal 3D world CV Kalman
+    pos = joints_obs[0].copy()
+    vel = np.zeros((22, 3), dtype=np.float64)
+    p11 = np.full((22, 3), r_base, dtype=np.float64)
+    p12 = np.zeros((22, 3), dtype=np.float64)
+    p22 = np.full((22, 3), 0.25, dtype=np.float64)
+
+    rec_pos[0] = pos
+    bone_len = {
+        jc: max(float(np.linalg.norm(joints_obs[0, jc] - joints_obs[0, parent_map[jc]])), 0.05)
+        for jc in leg_order
+    }
+    bone_n = {jc: 1 for jc in leg_order}
+
+    stance_sorted: list[float] = []
+    stance_ring: list[float] = []
+    fy0 = float(min(pos[J_L_FOOT, 1], pos[J_R_FOOT, 1]))
+    bisect.insort(stance_sorted, fy0)
+    stance_ring.append(fy0)
+    com_h_sum = float(DE_LEVA_JOINT_WEIGHTS @ pos[:, 1]) - fy0
+    floor_y_causal = np.zeros(T, dtype=np.float64)
+    l_pend_causal = np.zeros(T, dtype=np.float64)
+    floor_y_causal[0] = fy0
+    l_pend_causal[0] = float(np.clip(com_h_sum, 0.70, 1.15))
+
+    for t in range(1, T):
+        # Predict all 22 joints
+        pos = pos + dt * vel
+        n11 = p11 + 2.0 * dt * p12 + (dt ** 2) * p22 + q11
+        n12 = p12 + dt * p22 + q12
+        n22 = p22 + q22
+
+        # Always update the 16 non-leg joints
+        inn = joints_obs[t, non_leg] - pos[non_leg]
+        s = n11[non_leg] + r_base
+        k1 = n11[non_leg] / s
+        k2 = n12[non_leg] / s
+        pos[non_leg] += k1 * inn
+        vel[non_leg] += k2 * inn
+        p11[non_leg] = (1.0 - k1) * n11[non_leg]
+        p12[non_leg] = (1.0 - k1) * n12[non_leg]
+        p22[non_leg] = np.maximum(n22[non_leg] - k2 * n12[non_leg], 1e-9)
+
+        # Update or coast the 6 leg joints (parent -> child order)
+        gated_foot = {J_L_FOOT: False, J_R_FOOT: False}
+        for jc in leg_order:
+            jp = parent_map[jc]
+            c_t = float(conf_matrix[t, jc])
+            z_t = joints_obs[t, jc]
+            is_gated = c_t < conf_thresh
+            obs_b = float(np.linalg.norm(z_t - pos[jp]))
+            berr = abs(obs_b - bone_len[jc]) / max(bone_len[jc], 0.05)
+
+            if use_tier2_gate and (not is_gated):
+                cdist = float(np.linalg.norm(z_t - joints_obs[t, CONTRALATERAL_PAIR[jc]]))
+                if (berr > 0.22) or (c_t < 0.85 and cdist < 0.095):
+                    is_gated = True
+
+            if is_gated:
+                if jc in gated_foot:
+                    gated_foot[jc] = True
+                vel[jc] *= decay
+                p11[jc] = np.minimum(n11[jc], 1.0)
+                p12[jc] = np.clip(n12[jc] * decay, -1.0, 1.0)
+                p22[jc] = np.minimum(n22[jc] * (decay ** 2), 1.0)
+            else:
+                if c_t >= 0.85 and float(conf_matrix[t, jp]) >= 0.85 and berr < 0.15:
+                    bone_n[jc] += 1
+                    ab = max(1.0 / bone_n[jc], 0.02)
+                    bone_len[jc] = (1.0 - ab) * bone_len[jc] + ab * obs_b
+                inn_j = z_t - pos[jc]
+                s_j = n11[jc] + r_base
+                k1_j = n11[jc] / s_j
+                k2_j = n12[jc] / s_j
+                pos[jc] += k1_j * inn_j
+                vel[jc] += k2_j * inn_j
+                p11[jc] = (1.0 - k1_j) * n11[jc]
+                p12[jc] = (1.0 - k1_j) * n12[jc]
+                p22[jc] = np.maximum(n22[jc] - k2_j * n12[jc], 1e-9)
+
+        rec_pos[t] = pos
+        rec_vel[t] = vel
+
+        # Causal 5th-percentile floor_y & l_pend (matches kinematics.py physical definition)
+        if (not gated_foot[J_L_FOOT]) and (not gated_foot[J_R_FOOT]):
+            h_f = float(min(pos[J_L_FOOT, 1], pos[J_R_FOOT, 1]))
+        elif not gated_foot[J_L_FOOT]:
+            h_f = float(pos[J_L_FOOT, 1])
+        elif not gated_foot[J_R_FOOT]:
+            h_f = float(pos[J_R_FOOT, 1])
+        else:
+            h_f = None
+
+        if h_f is not None:
+            bisect.insort(stance_sorted, h_f)
+            stance_ring.append(h_f)
+            if len(stance_ring) > 300:
+                old = stance_ring.pop(0)
+                idx_o = bisect.bisect_left(stance_sorted, old)
+                if idx_o < len(stance_sorted):
+                    stance_sorted.pop(idx_o)
+
+        n_st = len(stance_sorted)
+        fy_t = stance_sorted[int(0.05 * (n_st - 1))] if n_st >= 5 else stance_sorted[0]
+        floor_y_causal[t] = fy_t
+        com_h_sum += float(DE_LEVA_JOINT_WEIGHTS @ pos[:, 1]) - fy_t
+        l_pend_causal[t] = float(np.clip(com_h_sum / (t + 1), 0.70, 1.15))
+
+    return {
+        "rec_pos": rec_pos,
+        "rec_vel": rec_vel,
+        "floor_y_causal": floor_y_causal,
+        "l_pend_causal": l_pend_causal,
     }
