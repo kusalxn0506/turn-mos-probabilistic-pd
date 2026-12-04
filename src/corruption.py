@@ -6,6 +6,8 @@ import numpy as np
 import scipy.interpolate as interp
 from src.kinematics import (
     J_PELVIS,
+    J_L_HIP,
+    J_R_HIP,
     J_L_KNEE,
     J_R_KNEE,
     J_L_ANKLE,
@@ -63,6 +65,71 @@ def inject_limb_swap_and_lag(
             conf[t, j_occ] = float(np.clip(c_state, 0.05, 0.90))
 
     return corrupted, conf
+
+
+def inject_overconfident_limb_swap(
+    joints_ref: np.ndarray,
+    mask_frames: np.ndarray,
+    occ_joints: list[int],
+    rng: np.random.Generator,
+    conf_val: float = 0.95,
+    hard_swap: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Adversarial overconfident limb-swap: identical limb-swap trajectory (smooth AR(1) lag
+    or hard instantaneous contralateral copy), while keypoint confidence stays flat high
+    (default 0.95) across the entire occlusion window with zero confidence dip.
+    """
+    if hard_swap:
+        corrupted = joints_ref.copy()
+        for j_occ in occ_joints:
+            j_near = CONTRALATERAL_MAP[j_occ]
+            corrupted[mask_frames, j_occ] = (
+                joints_ref[mask_frames, j_near]
+                + rng.normal(0.0, 0.008, (len(mask_frames), 3))
+            )
+    else:
+        corrupted, _ = inject_limb_swap_and_lag(joints_ref, mask_frames, occ_joints, rng)
+
+    conf = np.ones((len(joints_ref), 22), dtype=np.float64)
+    c_val = float(conf_val)
+    for j_occ in occ_joints:
+        conf[mask_frames, j_occ] = c_val
+    return corrupted, conf
+
+
+def inject_pelvis_yaw_ar1_jitter(
+    joints: np.ndarray,
+    std_deg: float = 10.0,
+    phi: float = 0.92,
+    rng: np.random.Generator | None = None,
+    whole_body: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Inject stationary AR(1) rotational yaw noise into observed hip markers (or whole body
+    around pelvis) in the horizontal XZ plane using the exact rot_y_from_yaw convention.
+    """
+    if rng is None:
+        rng = np.random.default_rng(0)
+    out = joints.copy()
+    T = len(out)
+    std_rad = float(np.deg2rad(std_deg))
+    innov_std = std_rad * float(np.sqrt(max(1.0 - phi ** 2, 1e-8)))
+    dyaw = np.zeros(T, dtype=np.float64)
+    if std_rad > 0.0:
+        dyaw[0] = rng.normal(0.0, std_rad)
+        for t in range(1, T):
+            dyaw[t] = phi * dyaw[t - 1] + rng.normal(0.0, innov_std)
+
+    c = np.cos(dyaw)
+    s = np.sin(dyaw)
+    p = out[:, J_PELVIS, :][:, [0, 2]]
+    joints_rot = list(range(1, 22)) if whole_body else [J_L_HIP, J_R_HIP]
+    for jh in joints_rot:
+        rel = out[:, jh, :][:, [0, 2]] - p
+        out[:, jh, 0] = p[:, 0] + c * rel[:, 0] + s * rel[:, 1]
+        out[:, jh, 2] = p[:, 1] - s * rel[:, 0] + c * rel[:, 1]
+    return out, dyaw
 
 
 def add_ar1_pose_noise(
