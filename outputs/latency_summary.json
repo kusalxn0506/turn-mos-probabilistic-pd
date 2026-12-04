@@ -19,58 +19,58 @@
     "total_frames": 14400,
     "stages": {
       "cv_kalman": {
-        "mean_ms_per_frame": 0.06319692965512837,
-        "median_ms_per_frame": 0.05993457707518246,
-        "p95_ms_per_frame": 0.07424505781980568,
-        "throughput_hz": 15823.553540608615
+        "mean_ms_per_frame": 0.05951721658978689,
+        "median_ms_per_frame": 0.05927326460045555,
+        "p95_ms_per_frame": 0.060820928774774075,
+        "throughput_hz": 16801.86099582485
       },
       "turn_imm": {
-        "mean_ms_per_frame": 0.48788096366883515,
-        "median_ms_per_frame": 0.4601132228951125,
-        "p95_ms_per_frame": 0.6160536768099215,
-        "throughput_hz": 2049.680300047087
+        "mean_ms_per_frame": 0.5151154631312237,
+        "median_ms_per_frame": 0.5111078416828403,
+        "p95_ms_per_frame": 0.536558715296754,
+        "throughput_hz": 1941.3123300964735
       },
       "mc_100": {
-        "mean_ms_per_frame": 0.3116173234634011,
-        "median_ms_per_frame": 0.29332054441005717,
-        "p95_ms_per_frame": 0.38691760170170003,
-        "throughput_hz": 3209.064210184862
+        "mean_ms_per_frame": 0.2962477923655469,
+        "median_ms_per_frame": 0.2945069444346397,
+        "p95_ms_per_frame": 0.30471717018372146,
+        "throughput_hz": 3375.552580544051
       },
       "mc_250": {
-        "mean_ms_per_frame": 0.45654795416339766,
-        "median_ms_per_frame": 0.4277961805605123,
-        "p95_ms_per_frame": 0.5610916546478015,
-        "throughput_hz": 2190.3504130961496
+        "mean_ms_per_frame": 0.43389447610631277,
+        "median_ms_per_frame": 0.4300523145906886,
+        "p95_ms_per_frame": 0.45789752554507385,
+        "throughput_hz": 2304.7078381218666
       },
       "mc_500": {
-        "mean_ms_per_frame": 0.6255067215250973,
-        "median_ms_per_frame": 0.5886972513609281,
-        "p95_ms_per_frame": 0.8014590099790238,
-        "throughput_hz": 1598.7038437601773
+        "mean_ms_per_frame": 0.5980619271496026,
+        "median_ms_per_frame": 0.5928662333139477,
+        "p95_ms_per_frame": 0.6123197309271846,
+        "throughput_hz": 1672.0676481883027
       },
       "conformal_gate": {
-        "mean_ms_per_frame": 0.0011910675554342256,
-        "median_ms_per_frame": 0.0011369215321287306,
-        "p95_ms_per_frame": 0.00144488087244099,
-        "throughput_hz": 839582.9400587035
+        "mean_ms_per_frame": 0.0011650144612455429,
+        "median_ms_per_frame": 0.0011498840548382658,
+        "p95_ms_per_frame": 0.0012262322060349914,
+        "throughput_hz": 858358.4438350042
       },
       "end_to_end_100": {
-        "mean_ms_per_frame": 0.8006893546876703,
-        "median_ms_per_frame": 0.7545900748987657,
-        "p95_ms_per_frame": 1.0044165355470291,
-        "throughput_hz": 1248.9238106457353
+        "mean_ms_per_frame": 0.8125282699580161,
+        "median_ms_per_frame": 0.806879600713728,
+        "p95_ms_per_frame": 0.8367118962511693,
+        "throughput_hz": 1230.7264091274888
       },
       "end_to_end_250": {
-        "mean_ms_per_frame": 0.9456199853876672,
-        "median_ms_per_frame": 0.8887420424192289,
-        "p95_ms_per_frame": 1.1785905884931305,
-        "throughput_hz": 1057.5072602659081
+        "mean_ms_per_frame": 0.950174953698782,
+        "median_ms_per_frame": 0.9425973951793922,
+        "p95_ms_per_frame": 0.9774100390091512,
+        "throughput_hz": 1052.437760127503
       },
       "end_to_end_500": {
-        "mean_ms_per_frame": 1.1145787527493665,
-        "median_ms_per_frame": 1.0477038485987578,
-        "p95_ms_per_frame": 1.4189579438243525,
-        "throughput_hz": 897.1999488894513
+        "mean_ms_per_frame": 1.114342404742072,
+        "median_ms_per_frame": 1.1095810471791387,
+        "p95_ms_per_frame": 1.1413982263790483,
+        "throughput_hz": 897.3902417645697
       }
     }
   },
@@ -80,58 +80,58 @@
     "total_frames": 3600,
     "stages": {
       "cv_kalman": {
-        "mean_ms_per_frame": 0.05968745416288988,
-        "median_ms_per_frame": 0.05975428050280445,
-        "p95_ms_per_frame": 0.0607042244680795,
-        "throughput_hz": 16753.939567785095
+        "mean_ms_per_frame": 0.060001528068419754,
+        "median_ms_per_frame": 0.06003761680201731,
+        "p95_ms_per_frame": 0.06105331830137099,
+        "throughput_hz": 16666.242214026614
       },
       "turn_imm": {
-        "mean_ms_per_frame": 0.4607015400284177,
-        "median_ms_per_frame": 0.45713634446858326,
-        "p95_ms_per_frame": 0.46631639084403614,
-        "throughput_hz": 2170.602685500718
+        "mean_ms_per_frame": 0.5079778360959608,
+        "median_ms_per_frame": 0.5081646999719346,
+        "p95_ms_per_frame": 0.5156941799375797,
+        "throughput_hz": 1968.5898260551126
       },
       "mc_100": {
-        "mean_ms_per_frame": 0.2935814119215744,
-        "median_ms_per_frame": 0.2943774306913838,
-        "p95_ms_per_frame": 0.29634828701899907,
-        "throughput_hz": 3406.2102006210603
+        "mean_ms_per_frame": 0.3006899771895001,
+        "median_ms_per_frame": 0.2937103026650018,
+        "p95_ms_per_frame": 0.35231601864021894,
+        "throughput_hz": 3325.684511824558
       },
       "mc_250": {
-        "mean_ms_per_frame": 0.4263438894607437,
-        "median_ms_per_frame": 0.4272519667412982,
-        "p95_ms_per_frame": 0.4295610976664142,
-        "throughput_hz": 2345.524410505423
+        "mean_ms_per_frame": 0.432976632534216,
+        "median_ms_per_frame": 0.4290700222352623,
+        "p95_ms_per_frame": 0.44126284560964757,
+        "throughput_hz": 2309.593462693336
       },
       "mc_500": {
-        "mean_ms_per_frame": 0.5873225235781219,
-        "median_ms_per_frame": 0.586643169420616,
-        "p95_ms_per_frame": 0.5914950543309614,
-        "throughput_hz": 1702.6420064868948
+        "mean_ms_per_frame": 0.5939876619474187,
+        "median_ms_per_frame": 0.5905822917055856,
+        "p95_ms_per_frame": 0.605458851997456,
+        "throughput_hz": 1683.5366524642097
       },
       "conformal_gate": {
-        "mean_ms_per_frame": 0.0011463427735078665,
-        "median_ms_per_frame": 0.0011385444344745744,
-        "p95_ms_per_frame": 0.0012025325526742057,
-        "throughput_hz": 872339.4285811649
+        "mean_ms_per_frame": 0.0011894094738333174,
+        "median_ms_per_frame": 0.001166783396102902,
+        "p95_ms_per_frame": 0.0012757984546220137,
+        "throughput_hz": 840753.3502967027
       },
       "end_to_end_100": {
-        "mean_ms_per_frame": 0.7554292947235,
-        "median_ms_per_frame": 0.7531925945335792,
-        "p95_ms_per_frame": 0.7634670287855746,
-        "throughput_hz": 1323.7506236318477
+        "mean_ms_per_frame": 0.8098572227592941,
+        "median_ms_per_frame": 0.802483794622175,
+        "p95_ms_per_frame": 0.852347027183795,
+        "throughput_hz": 1234.7855546597011
       },
       "end_to_end_250": {
-        "mean_ms_per_frame": 0.8881917722626694,
-        "median_ms_per_frame": 0.8860877333467619,
-        "p95_ms_per_frame": 0.896749688852449,
-        "throughput_hz": 1125.8829807131617
+        "mean_ms_per_frame": 0.9421438781040099,
+        "median_ms_per_frame": 0.9377645860594284,
+        "p95_ms_per_frame": 0.9589675527078927,
+        "throughput_hz": 1061.4090090065872
       },
       "end_to_end_500": {
-        "mean_ms_per_frame": 1.0491704063800473,
-        "median_ms_per_frame": 1.046338777976214,
-        "p95_ms_per_frame": 1.061914825210503,
-        "throughput_hz": 953.1340132346089
+        "mean_ms_per_frame": 1.1031549075172127,
+        "median_ms_per_frame": 1.1005355334620819,
+        "p95_ms_per_frame": 1.1140078518009333,
+        "throughput_hz": 906.4910042875342
       }
     }
   }
