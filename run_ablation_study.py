@@ -7,6 +7,7 @@
 #   - Table 5C: Outer-Swing vs. Inner-Pivot Leg Occlusion Symmetry Audit
 #   - Table 5D: Realistic 15 mm AR(1) 22-Joint Monocular Pose Noise Stress Test
 #   - Table 5E: Virtual Fixed-Camera Ray-Cast Self-Occlusion (+ 10 mm AR(1) Pose Noise)
+#   - Table 5F–J: Adversarial Overconfident Swap (conf=0.95) & 10° AR(1) Pelvis-Yaw Jitter
 # Note: For academic research/informational purposes only; not a medical device.
 
 import os
@@ -46,6 +47,8 @@ from src.corruption import (
     add_ar1_pose_noise,
     inject_camera_raycast_occlusion,
     inject_limb_swap_and_lag,
+    inject_overconfident_limb_swap,
+    inject_pelvis_yaw_ar1_jitter,
     reconstruct_spline,
 )
 
@@ -229,7 +232,38 @@ def _worker(task: tuple) -> dict | None:
         reacq_idx = np.where(reacq_mask)[0]
         raycast_res, _ = _run_four_methods(obs_rc_n, conf_rc, joints, bio_ref, occ_idx, reacq_idx, dom_j, fps, 0.010)
 
+    # ---------------------------------------------------------------
+    # PART G–K: Adversarial Overconfident Swap (0.95) + 10° AR(1) Yaw
+    # ---------------------------------------------------------------
+    obs_ovc, conf_ovc = inject_overconfident_limb_swap(
+        joints, occ_50, oj_outer, np.random.default_rng(1000 + idx_seed), conf_val=0.95, hard_swap=False
+    )
+    ovc95_res, _ = _run_four_methods(obs_ovc, conf_ovc, joints, bio_ref, occ_50, reacq_50, oj_outer, fps, SIGMA_MEAS_CLEAN)
+
+    obs_hovc, conf_hovc = inject_overconfident_limb_swap(
+        joints, occ_50, oj_outer, np.random.default_rng(85000 + idx_seed), conf_val=0.95, hard_swap=True
+    )
+    hovc95_res, _ = _run_four_methods(obs_hovc, conf_hovc, joints, bio_ref, occ_50, reacq_50, oj_outer, fps, SIGMA_MEAS_CLEAN)
+
+    obs_yh, dy_h = inject_pelvis_yaw_ar1_jitter(
+        obs_50, std_deg=10.0, phi=0.92, rng=np.random.default_rng(90000 + idx_seed), whole_body=False
+    )
+    yaw_hip_res, (_, _, imm_yh, _) = _run_four_methods(obs_yh, conf_50, joints, bio_ref, occ_50, reacq_50, oj_outer, fps, SIGMA_MEAS_CLEAN)
+    raw_yaw_mae_deg = float(np.mean(np.abs(np.rad2deg(dy_h))))
+    imm_yaw_mae_deg = float(np.mean(np.abs(np.rad2deg(imm_yh["pelvis"]["yaw"] - bio_ref["yaw"]))))
+
+    obs_yw, _ = inject_pelvis_yaw_ar1_jitter(
+        obs_50, std_deg=10.0, phi=0.92, rng=np.random.default_rng(90000 + idx_seed), whole_body=True
+    )
+    yaw_all_res, _ = _run_four_methods(obs_yw, conf_50, joints, bio_ref, occ_50, reacq_50, oj_outer, fps, SIGMA_MEAS_CLEAN)
+
+    obs_comb, _ = inject_pelvis_yaw_ar1_jitter(
+        obs_ovc, std_deg=10.0, phi=0.92, rng=np.random.default_rng(90000 + idx_seed), whole_body=False
+    )
+    comb_ovc_yaw_res, _ = _run_four_methods(obs_comb, conf_ovc, joints, bio_ref, occ_50, reacq_50, oj_outer, fps, SIGMA_MEAS_CLEAN)
+
     return {
+        "idx_seed": idx_seed,
         "raw_glitch": raw_glitch,
         "ablation": ablation_res,
         "duration": dur_res,
@@ -238,6 +272,13 @@ def _worker(task: tuple) -> dict | None:
         "noise_15mm_ar1": noise15_res,
         "raycast_10mm": raycast_res,
         "raycast_dur_s": rc_dur_s,
+        "overconfident_swap_95": ovc95_res,
+        "hard_overconfident_swap_95": hovc95_res,
+        "pelvis_yaw_10deg": yaw_hip_res,
+        "whole_body_yaw_10deg": yaw_all_res,
+        "overconfident_plus_yaw10": comb_ovc_yaw_res,
+        "raw_yaw_mae_deg": raw_yaw_mae_deg,
+        "imm_yaw_mae_deg": imm_yaw_mae_deg,
     }
 
 
@@ -260,18 +301,21 @@ def main():
             ))
             idx_seed += 1
 
-    n_workers = min(8, os.cpu_count() or 4)
-    print(f"Running Milestone 3.1 (v2.0) Strictly Causal Ablation & Realism Suite across {len(tasks)} walks ({n_workers} workers)...")
+    n_workers = min(10, os.cpu_count() or 4)
+    tasks_ordered = sorted(tasks, key=lambda x: -len(x[3]))
+    print(f"Running Milestone 3.1 (v2.1) Strictly Causal Ablation & Realism Suite across {len(tasks)} walks ({n_workers} workers, LPT)...")
 
     recs = []
     done = 0
     with ProcessPoolExecutor(max_workers=n_workers) as pool:
-        for res in pool.map(_worker, tasks, chunksize=2):
+        for res in pool.map(_worker, tasks_ordered, chunksize=1):
             done += 1
             if res is not None:
                 recs.append(res)
-            if done % 100 == 0 or done == len(tasks):
+            if done % 50 == 0 or done == len(tasks):
                 print(f"  Processed {done}/{len(tasks)} walks -> {len(recs)} valid turns ({time.time() - t0:.1f}s)", flush=True)
+
+    recs.sort(key=lambda r: r["idx_seed"])
 
     clean_recs = [r for r in recs if not r["raw_glitch"]]
     rc_recs = [r for r in recs if r["raycast_10mm"] is not None]
@@ -334,15 +378,20 @@ def main():
             "imm_flip": float(np.mean([r["anthro"][a_tag]["imm_flip"] for r in recs])),
         }
 
-    # TABLE 5C/D/E: REALISM AUDITS (Inner-Pivot, 15 mm AR(1) Noise, Camera Ray-Cast)
+    # TABLE 5C–J: REALISM & ADVERSARIAL STRESS AUDITS
     realism_summary = {}
     print("\n" + "=" * 108)
-    print("TABLE 5C/D/E — REALISM AUDITS (Inner-Pivot Occlusion | 15 mm AR(1) Pose Noise | Virtual Camera Ray-Cast)")
+    print("TABLE 5C–J — REALISM & ADVERSARIAL STRESS AUDITS (Confidence-Free Gate + Pelvis-Yaw Stress Tests)")
     print("=" * 108)
     for title, rkey, subset in (
         ("Inner-Pivot Leg (0.50 s, 0 mm)", "inner_pivot", recs),
         ("15 mm AR(1) 22-Joint Noise + Swap", "noise_15mm_ar1", recs),
         (f"Camera Ray-Cast + 10 mm AR(1) (N={len(rc_recs)})", "raycast_10mm", rc_recs),
+        ("Overconfident Smooth Limb-Swap (conf=0.95 flat)", "overconfident_swap_95", recs),
+        ("Overconfident Hard Swap (conf=0.95 flat)", "hard_overconfident_swap_95", recs),
+        ("Noisy Pelvis-Yaw 10 deg AR(1) + Std Swap", "pelvis_yaw_10deg", recs),
+        ("Whole-Body Yaw 10 deg AR(1) + Std Swap", "whole_body_yaw_10deg", recs),
+        ("Combined Overconfident (0.95) + 10 deg Pelvis-Yaw", "overconfident_plus_yaw10", recs),
     ):
         realism_summary[rkey] = {}
         print(f"--- {title} ---")
@@ -355,6 +404,9 @@ def main():
                 f"Vel {s['vel_occ']:5.1f}/{s['vel_reacq']:5.1f} cm/s | "
                 f"Hof MoS MAE {s['mos_ml_mae']:5.2f} cm | Flip {s['flip_occ']:5.2f}/{s['flip_reacq']:5.2f}%"
             )
+    raw_yaw_deg = float(np.mean([r["raw_yaw_mae_deg"] for r in recs]))
+    imm_yaw_deg = float(np.mean([r["imm_yaw_mae_deg"] for r in recs]))
+    print(f"  [Pelvis-Yaw 10 deg AR(1) Heading MAE: Raw Hip Axis = {raw_yaw_deg:.2f} deg -> Turn-IMM Fused = {imm_yaw_deg:.2f} deg]")
     print("=" * 108)
 
     # FIGURE C: COMPONENT ABLATION & DURATION STRESS SWEEP (300 DPI)
@@ -435,6 +487,10 @@ def main():
                 "glitch_sensitivity": glitch_summary,
                 "anthropometry_sensitivity": anthro_summary,
                 "realism_audits": realism_summary,
+                "pelvis_yaw_10deg_yaw_mae_deg": {
+                    "raw_hip": raw_yaw_deg,
+                    "turn_imm": imm_yaw_deg,
+                },
             },
             f,
             indent=2,
