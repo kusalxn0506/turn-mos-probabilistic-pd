@@ -5,13 +5,13 @@
 [![Core: Pure NumPy / SciPy](https://img.shields.io/badge/Core-Pure%20NumPy%20%2F%20SciPy-013243.svg)](https://numpy.org/)
 [![Benchmark: CARE-PD Two-Continent](https://img.shields.io/badge/CARE--PD-1%2C154%20Turns%20%7C%2084%20Subjects-brightgreen.svg)](https://huggingface.co/datasets/vida-adl/CARE-PD)
 [![Causality: Verified 0.0 Leak](https://img.shields.io/badge/Causality-Bit--Exact%200.0%20Leak-success.svg)](#single-core-streaming-latency--causality)
-[![Throughput: 953 Hz @ 1 Core](https://img.shields.io/badge/1--Core%20CPU-953%20Hz%20(31.8x%20RT)-blueviolet.svg)](#single-core-streaming-latency--causality)
+[![Throughput: 907 Hz @ 1 Core](https://img.shields.io/badge/1--Core%20CPU-907%20Hz%20(30.2x%20RT)-blueviolet.svg)](#single-core-streaming-latency--causality)
 
 > **Core Scientific Question:** *Can we trust markerless dynamic lateral stability metrics ($\text{XCoM}$ and Hof's outer-lateral Margin of Stability, $\text{MoS}_{ML}$) during Parkinsonian turning when monocular self-occlusion induces limb-swaps, and can calibrated probabilistic intervals protect clinical inference?*
 
-Standard 3D pose benchmarks judge accuracy by spatial joint error (**MPJPE**). Dynamic balance indicators, however, scale directly with **Center of Mass velocity** ($\text{XCoM}_t = \mathbf{c}_t + \dot{\mathbf{c}}_t/\omega_0$). Across **1,154 Parkinsonian turning bouts and 84 unique participants from two continents** (`KUL-DT-T`, Belgium and `E-LC`, USA via CARE-PD), we demonstrate that deceptive mid-pivot contralateral limb-swaps inject $22\text{–}48\text{ cm/s}$ CoM velocity spikes into deterministic baselines—collapsing subject-level turning stability rankings ($\rho = 0.25\text{–}0.32$) and **erasing genuine mixed-effects clinical findings** on *both* continents (`KUL-DT-T` Freezer vs. Non-Freezer LMM $p = 0.112$; `E-LC` OFF vs. ON Levodopa LMM $p = 0.076$).
+Standard 3D pose benchmarks judge accuracy by spatial joint error (**MPJPE**). Dynamic balance indicators, however, scale directly with **Center of Mass velocity** ($\text{XCoM}_t = \mathbf{c}_t + \dot{\mathbf{c}}_t/\omega_0$). Across **1,154 Parkinsonian turning bouts and 84 unique participants from two continents** (`KUL-DT-T`, Belgium and `E-LC`, USA via CARE-PD), we demonstrate that deceptive mid-pivot contralateral limb-swaps inject $22\text{–}48\text{ cm/s}$ CoM velocity spikes into deterministic baselines—collapsing subject-level turning stability rankings ($\rho = 0.25\text{–}0.35$) and **erasing genuine mixed-effects clinical findings** on *both* continents (`KUL-DT-T` Freezer vs. Non-Freezer LMM $p = 0.112$; `E-LC` OFF vs. ON Levodopa LMM $p = 0.076$).
 
-This repository implements a **100% strictly causal, frame-by-frame streaming** **Two-Stage Turn-Aware Interacting Multiple Model (`TurnIMMOnlineTracker`)** coupled with a **Vectorized $M=500$ Monte Carlo Soft-BoS Stability Engine** and **Regime-Conditional Split Conformal Abstention**, running end-to-end at **`1.049 ms/frame` (`953.1 Hz`, `31.8×` real-time headroom at 30 Hz)** on a single ARM64 CPU core.
+This repository implements a **100% strictly causal, frame-by-frame streaming** **Two-Stage Turn-Aware Interacting Multiple Model (`TurnIMMOnlineTracker`)** hardened with a **confidence-free contralateral-directed whole-leg CUSUM anti-swap gate** and **zero-lag multi-segment yaw fusion**, coupled with a **Vectorized $M=500$ Monte Carlo Soft-BoS Stability Engine** and **Regime-Conditional Split Conformal Abstention**, running end-to-end at **`1.103 ms/frame` (`906.5 Hz`, `30.2×` real-time headroom at 30 Hz)** on a single ARM64 CPU core.
 
 ---
 
@@ -32,21 +32,21 @@ All causal estimators (World CV-Kalman, Gated+Damped World CV, and frozen Turn-I
 | Cohort & Rate | Method | Occ MPJPE | CoM Vel RMSE *(Occ / Reacq)* | Hof $\text{MoS}_{ML}$ MAE | Flip% *(Occ / Reacq)* | Subject $\rho$ / MAE |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`KUL-DT-T` 100 Hz** *(593 turns, 27 subj)* | Offline Spline* | `187.4 mm` | `32.8 / 47.6 cm/s` | `4.41 cm` | `7.96% / 1.66%` | `0.863` / `5.02 cm` |
-| | World CV-Kalman | `178.6 mm` | `8.4 / 24.7 cm/s` | `5.38 cm` | `8.32% / 0.94%` | `0.322` / `6.44 cm` |
-| | Gated+Damped World CV | `179.4 mm` | `8.4 / 15.6 cm/s` | `5.08 cm` | `12.58% / 0.94%` | `0.157` / `6.74 cm` |
-| | **Turn-IMM (Ours)** | **`124.0 mm`** | **`6.4 / 5.0 cm/s`** | **`1.83 cm`** | **`3.12% / 0.62%`** | **`0.965` / `1.21 cm`** |
+| | World CV-Kalman | `178.6 mm` | `8.4 / 24.7 cm/s` | `5.38 cm` | `8.32% / 0.94%` | `0.350` / `6.30 cm` |
+| | Gated+Damped World CV | `179.4 mm` | `8.4 / 15.6 cm/s` | `5.08 cm` | `12.58% / 0.94%` | `0.180` / `6.63 cm` |
+| | **Turn-IMM (Ours)** | **`115.4 mm`** | **`6.1 / 4.2 cm/s`** | **`1.59 cm`** | **`2.24% / 0.46%`** | **`0.966` / `0.73 cm`** |
 | **`KUL-DT-T` 33.3 Hz** *(593 turns, 27 subj)* | Offline Spline* | `180.3 mm` | `19.8 / 27.4 cm/s` | `4.53 cm` | `6.60% / 0.94%` | `0.767` / `4.54 cm` |
-| | World CV-Kalman | `172.1 mm` | `8.3 / 26.1 cm/s` | `5.07 cm` | `7.64% / 0.94%` | `0.400` / `5.96 cm` |
-| | Gated+Damped World CV | `173.6 mm` | `8.2 / 15.1 cm/s` | `4.68 cm` | `11.16% / 0.91%` | `0.249` / `6.03 cm` |
-| | **Turn-IMM (Ours)** | **`139.4 mm`** | **`6.6 / 4.6 cm/s`** | **`2.39 cm`** | **`4.51% / 0.67%`** | **`0.910` / `2.29 cm`** |
+| | World CV-Kalman | `172.1 mm` | `8.3 / 26.1 cm/s` | `5.07 cm` | `7.64% / 0.94%` | `0.456` / `5.84 cm` |
+| | Gated+Damped World CV | `173.6 mm` | `8.2 / 15.1 cm/s` | `4.68 cm` | `11.16% / 0.91%` | `0.273` / `5.96 cm` |
+| | **Turn-IMM (Ours)** | **`121.0 mm`** | **`5.8 / 3.7 cm/s`** | **`1.84 cm`** | **`3.03% / 0.46%`** | **`0.934` / `1.22 cm`** |
 | **`E-LC` 120 Hz** *(561 turns, 57 subj, Frozen)* | Offline Spline* | `173.8 mm` | `31.5 / 45.1 cm/s` | `5.41 cm` | `3.43% / 0.72%` | `0.849` / `5.22 cm` |
 | | World CV-Kalman | `164.6 mm` | `8.0 / 22.0 cm/s` | `7.77 cm` | `10.09% / 0.25%` | `0.250` / `9.83 cm` |
 | | Gated+Damped World CV | `168.5 mm` | `7.1 / 12.0 cm/s` | `7.40 cm` | `15.12% / 0.19%` | `0.194` / `10.43 cm` |
-| | **Turn-IMM (Ours, Frozen)** | **`95.8 mm`** | **`6.0 / 5.2 cm/s`** | **`2.88 cm`** | **`0.66% / 0.10%`** | **`0.952` / `1.02 cm`** |
+| | **Turn-IMM (Ours, Frozen)** | **`87.8 mm`** | **`5.8 / 4.7 cm/s`** | **`2.67 cm`** | **`0.40% / 0.10%`** | **`0.963` / `0.71 cm`** |
 | **`E-LC` 30.0 Hz** *(561 turns, 57 subj, Frozen)* | Offline Spline* | `164.3 mm` | `16.5 / 22.5 cm/s` | `5.82 cm` | `3.74% / 0.18%` | `0.671` / `5.63 cm` |
 | | World CV-Kalman | `155.5 mm` | `7.7 / 23.5 cm/s` | `7.10 cm` | `8.47% / 0.18%` | `0.307` / `8.85 cm` |
 | | Gated+Damped World CV | `159.0 mm` | `6.8 / 11.6 cm/s` | `6.60 cm` | `13.56% / 0.12%` | `0.331` / `9.47 cm` |
-| | **Turn-IMM (Ours, Frozen)** | **`118.7 mm`** | **`6.3 / 4.7 cm/s`** | **`3.39 cm`** | **`1.50% / 0.15%`** | **`0.877` / `2.01 cm`** |
+| | **Turn-IMM (Ours, Frozen)** | **`92.7 mm`** | **`5.5 / 4.1 cm/s`** | **`2.80 cm`** | **`0.90% / 0.06%`** | **`0.926` / `1.00 cm`** |
 
 *\*Offline Spline is non-causal (peeks at post-occlusion future frames).*
 
@@ -54,12 +54,12 @@ All causal estimators (World CV-Kalman, Gated+Damped World CV, and frozen Turn-I
 
 | Cohort & Regime | PICP 90 / 95% | Per-Subj PICP90 | MPIW 90% | Brier *(CV $\to$ MC)* | ECE | Flip AUROC | Flip: Raw $\to$ Safe *(Flag%)* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `KUL-DT-T` 100 Hz — LOSO Visible | `90.0 / 94.9%` | `88.9 ± 5.0%` | `3.2 cm` | `0.0033 → 0.0020` | `0.002` | `0.947` | `0.26% → 0.03%` (`1.3%`) |
-| `KUL-DT-T` 100 Hz — LOSO Occ+Reacq | `90.9 / 96.1%` | `90.7 ± 4.7%` | `8.0 cm` | `0.0621 → 0.0164` | `0.013` | **`0.973`** | **`2.25% → 0.09%`** (`12.7%`) |
-| `KUL-DT-T` 33.3 Hz — LOSO Occ+Reacq | `89.9 / 95.8%` | `90.0 ± 4.9%` | `9.0 cm` | `0.0600 → 0.0204` | `0.026` | **`0.971`** | **`2.99% → 0.05%`** (`16.7%`) |
-| `E-LC` 120 Hz — Zero-Shot KUL $\to$ E-LC (Occ+Re) | `81.8 / 88.7%` | `81.3 ± 10.4%` | `8.8 cm` | `0.0728 → 0.0032` | **`0.004`** | **`0.993`** | **`0.38% → 0.01%`** (`2.8%`) |
-| `E-LC` 120 Hz — In-Site 57-Subj LOSO (Occ+Re) | **`89.8 / 94.9%`** | `88.9 ± 8.2%` | `11.9 cm` | `0.0728 → 0.0037` | `0.009` | **`0.993`** | **`0.38% → 0.00%`** (`4.8%`) |
-| `E-LC` 30.0 Hz — In-Site 57-Subj LOSO (Occ+Re) | **`89.2 / 94.5%`** | `89.2 ± 9.6%` | `13.6 cm` | `0.0616 → 0.0067` | `0.015` | **`0.993`** | **`0.69% → 0.01%`** (`6.9%`) |
+| `KUL-DT-T` 100 Hz — LOSO Visible | `89.8 / 94.9%` | `88.8 ± 4.9%` | `3.3 cm` | `0.0033 → 0.0024` | `0.002` | `0.942` | `0.30% → 0.06%` (`1.4%`) |
+| `KUL-DT-T` 100 Hz — LOSO Occ+Reacq | `92.6 / 97.2%` | `92.8 ± 4.0%` | `7.6 cm` | `0.0621 → 0.0132` | `0.011` | **`0.974`** | **`1.70% → 0.03%`** (`11.4%`) |
+| `KUL-DT-T` 33.3 Hz — LOSO Occ+Reacq | `92.2 / 96.9%` | `92.4 ± 4.6%` | `8.6 cm` | `0.0577 → 0.0164` | `0.018` | **`0.967`** | **`2.19% → 0.07%`** (`14.0%`) |
+| `E-LC` 120 Hz — Zero-Shot KUL $\to$ E-LC (Occ+Re) | `82.0 / 90.0%` | `81.7 ± 10.7%` | `8.2 cm` | `0.0728 → 0.0024` | **`0.003`** | **`0.996`** | **`0.30% → 0.00%`** (`2.2%`) |
+| `E-LC` 120 Hz — In-Site 57-Subj LOSO (Occ+Re) | **`90.1 / 95.0%`** | `89.3 ± 8.6%` | `11.4 cm` | `0.0728 → 0.0028` | `0.006` | **`0.996`** | **`0.30% → 0.00%`** (`3.9%`) |
+| `E-LC` 30.0 Hz — In-Site 57-Subj LOSO (Occ+Re) | **`90.0 / 95.1%`** | `90.0 ± 7.9%` | `13.5 cm` | `0.0621 → 0.0042` | `0.011` | **`0.994`** | **`0.49% → 0.01%`** (`6.4%`) |
 
 ### 3. Clinical Mixed-Effects LMM Inference Protection (`run_clinical_stats_audit.py`)
 
@@ -68,14 +68,18 @@ All causal estimators (World CV-Kalman, Gated+Damped World CV, and frozen Turn-I
 | **Ground-Truth** | **`+3.29 ± 1.26 cm`** *($p = 0.0107$, ICC $= 0.45$)* | **`+1.40 ± 0.41 cm`** *($p = 6.65\times 10^{-4}$, ICC $= 0.39$)* | Reference |
 | World CV-Kalman | `+1.04 ± 0.66 cm` *($p = 0.1117$ — **erased**)* | `+0.91 ± 0.51 cm` *($p = 0.0759$ — **erased**)* | **2/2 LOST (Type II)** |
 | Gated+Damped World CV | `+1.01 ± 0.89 cm` *($p = 0.2443$ — **erased**)* | `+1.92 ± 0.70 cm` *($p = 0.0064$, SE $+71\%$)* | **1/2 LOST** |
-| **Turn-IMM (Ours)** | **`+3.35 ± 1.36 cm`** *($p = 0.0155$, ICC $= 0.47$)* | **`+1.66 ± 0.44 cm`** *($p = 2.13\times 10^{-4}$, ICC $= 0.34$)* | **2/2 PRESERVED** |
+| **Turn-IMM (Ours)** | **`+3.52 ± 1.32 cm`** *($p = 0.0095$, ICC $= 0.48$)* | **`+1.70 ± 0.40 cm`** *($p = 2.95\times 10^{-5}$, ICC $= 0.41$)* | **2/2 PRESERVED** |
 
-### 4. Realism Audits Across All 593 `KUL-DT-T` Turns (`run_ablation_study.py`)
+### 4. Realism & Adversarial Stress Audits Across All 593 `KUL-DT-T` Turns (`run_ablation_study.py`)
 
-* **Occlusion Duration Sweep (`0.25 s → 0.50 s → 0.75 s`):** Turn-IMM **`0.88 → 1.83 → 3.14 cm`** vs. World CV-Kalman (`4.40 → 5.43 → 6.37 cm`) and Gated World CV (`2.84 → 5.12 → 6.69 cm`).
-* **Inner-Pivot Leg Occlusion (`0.50 s`):** Turn-IMM **`1.92 cm`** (`87.6 mm` MPJPE, `3.30%` Flip) vs. Gated World CV (`3.33 cm`), World CV (`4.48 cm`), Offline Spline (`4.99 cm`).
-* **15 mm AR(1) 22-Joint Monocular Pose Noise + Limb-Swap:** Turn-IMM **`4.26 cm`** (`6.27%` Flip) vs. Spline (`6.43 cm`), Gated World CV (`6.79 cm`), World CV (`6.95 cm`).
-* **Virtual Fixed-Camera Ray-Cast Self-Occlusion + 10 mm AR(1) Noise (`591/593` turns naturally triggered):** Turn-IMM **`3.64 cm`** (`90.9 mm` MPJPE, `4.05%` Flip) vs. Gated World CV (`4.61 cm`), World CV (`5.13 cm`), Spline (`5.56 cm`).
+* **Occlusion Duration Sweep (`0.25 s → 0.50 s → 0.75 s`):** Turn-IMM **`0.90 → 1.59 → 2.90 cm`** vs. World CV-Kalman (`4.39 → 5.38 → 6.28 cm`) and Gated World CV (`2.83 → 5.08 → 6.63 cm`).
+* **Inner-Pivot Leg Occlusion (`0.50 s`):** Turn-IMM **`1.76 cm`** (`86.9 mm` MPJPE, `3.34%` Flip) vs. Gated World CV (`3.32 cm`), World CV (`4.46 cm`), Offline Spline (`4.99 cm`).
+* **15 mm AR(1) 22-Joint Monocular Pose Noise + Limb-Swap:** Turn-IMM **`3.99 cm`** (`6.10%` Flip) vs. Spline (`6.43 cm`), Gated World CV (`6.60 cm`), World CV (`6.74 cm`).
+* **Virtual Fixed-Camera Ray-Cast Self-Occlusion + 10 mm AR(1) Noise (`591/593` turns naturally triggered):** Turn-IMM **`3.52 cm`** (`83.5 mm` MPJPE, `3.73%` Flip) vs. Gated World CV (`4.56 cm`), World CV (`5.08 cm`), Spline (`5.56 cm`).
+* **Overconfident Smooth Limb-Swap (`conf = 0.95` flat, zero confidence dip):** Turn-IMM **`1.78 cm`** (`118.8 mm` MPJPE, `2.11%` Flip) vs. Offline Spline (`4.46 cm`), Gated World CV (`5.57 cm`), World CV (`5.58 cm`) — `-68%` vs. Gated-CV/CV.
+* **Overconfident Hard Instant Swap (`conf = 0.95` flat):** Turn-IMM **`1.37 cm`** (`106.3 mm` MPJPE, `1.20%` Flip) vs. Spline (`5.37 cm`), Gated World CV (`7.27 cm`), World CV (`7.31 cm`) — `-81%` vs. Gated-CV/CV.
+* **Noisy Pelvis-Yaw (`10°` AR(1) $\phi=0.92$) + Swap:** Turn-IMM **`2.20 cm`** (heading MAE attenuated `7.97° → 5.15°` zero-lag) vs. Spline (`5.08 cm`), Gated World CV (`5.56 cm`), World CV (`5.80 cm`); remains **`3.27 cm`** under **Whole-Body `10°` AR(1) Yaw Jitter** vs. `5.39–5.63 cm`.
+* **Combined Overconfident (`conf = 0.95`) + `10°` AR(1) Pelvis-Yaw:** Turn-IMM **`2.34 cm`** (`3.76%` Flip) vs. Spline (`5.14 cm`), Gated World CV (`5.94 cm`), World CV (`5.95 cm`).
 
 ---
 
@@ -83,8 +87,8 @@ All causal estimators (World CV-Kalman, Gated+Damped World CV, and frozen Turn-I
 
 Measured strictly frame-by-frame (`TurnIMMOnlineTracker.step()` + `propagate_mc_mos_frame()` + online conformal gate) on a single ARM64 CPU thread (`OMP/BLAS threads = 1`, 20 real `E-LC` turns):
 * **Bit-Exact Causality Invariance Verified:** Perturbing all future frames $t > t_{\text{cut}}$ by $+99\text{ m}$ yields `0.0` difference across `rec_pos`, `rec_vel`, `local_covs`, `floor_y_causal`, `l_pend_causal`, and `MC-MoS`.
-* **120 Hz MoCap:** `1.115 ms/frame` (**`897.2 Hz`**, `7.5×` real-time) for full end-to-end `Turn-IMM + M=500 MC + Conformal Gate`.
-* **30.0 Hz Clinical Video:** **`1.049 ms/frame`** (**`953.1 Hz`**, **`31.8×` real-time headroom**, `< 3.2%` of the 33.33 ms budget).
+* **120 Hz MoCap:** `1.114 ms/frame` (**`897.4 Hz`**, `7.5×` real-time) for full end-to-end `Turn-IMM + M=500 MC + Conformal Gate`.
+* **30.0 Hz Clinical Video:** **`1.103 ms/frame`** (**`906.5 Hz`**, **`30.2×` real-time headroom**, `< 3.4%` of the 33.33 ms budget).
 
 ---
 
