@@ -22,11 +22,15 @@ from src.kinematics import (
     J_R_ANKLE,
     J_L_FOOT,
     J_R_FOOT,
+    J_L_SHOULDER,
+    J_R_SHOULDER,
 )
 
 # Lower-limb kinematic chains (processed parent -> child)
 LEFT_CHAIN = [(J_L_HIP, J_L_KNEE), (J_L_KNEE, J_L_ANKLE), (J_L_ANKLE, J_L_FOOT)]
 RIGHT_CHAIN = [(J_R_HIP, J_R_KNEE), (J_R_KNEE, J_R_ANKLE), (J_R_ANKLE, J_R_FOOT)]
+LEFT_LEG_JOINTS = (J_L_KNEE, J_L_ANKLE, J_L_FOOT)
+RIGHT_LEG_JOINTS = (J_R_KNEE, J_R_ANKLE, J_R_FOOT)
 LEG_JOINTS = [J_L_KNEE, J_R_KNEE, J_L_ANKLE, J_R_ANKLE, J_L_FOOT, J_R_FOOT]
 UPPER_JOINTS = [j for j in range(22) if j not in ([J_PELVIS] + LEG_JOINTS)]
 CONTRALATERAL_PAIR = {
@@ -228,6 +232,13 @@ def _raw_pelvis_yaw_frame(joints_t: np.ndarray) -> float:
     return float(np.arctan2(-hip_z, hip_x))
 
 
+def _raw_shoulder_yaw_frame(joints_t: np.ndarray) -> float:
+    """Single-frame raw shoulder yaw angle in (-pi, pi] from acromial/shoulder axis."""
+    sh_x = float(joints_t[J_L_SHOULDER, 0] - joints_t[J_R_SHOULDER, 0])
+    sh_z = float(joints_t[J_L_SHOULDER, 2] - joints_t[J_R_SHOULDER, 2])
+    return float(np.arctan2(-sh_z, sh_x))
+
+
 # =====================================================================
 # 2. TRUE FRAME-BY-FRAME ONLINE CAUSAL TURN-IMM TRACKER
 # =====================================================================
@@ -334,6 +345,14 @@ class TurnIMMOnlineTracker:
         self.Pi_limb = _make_markov_pi(dt, tau_stay_1=0.40, tau_stay_2=0.40)
         self.reacq_len = max(int(0.06 * self.fps), 3)
 
+        # Hardened v2.1 multi-segment yaw fusion & confidence-free CUSUM constants
+        self.yaw_deadband = 0.028
+        self.leg_nis_th = 24.0 + 4.0 * max(0.0, min((dt - 0.012) / 0.022, 1.0))
+        self.lat_drift_min = 0.012
+        self.jump_floor = max(0.045, 1.8 * dt, 3.5 * self.sigma_meas)
+        self.reacq_unlock_min = max(int(round(0.045 * self.fps)), 3)
+        self.r_yaw_base = self.sigma_yaw ** 2
+
         # Ordered list of (parent, child, contra, side_sign) for lower limbs
         self._limb_specs = [
             (jp, jc, CONTRALATERAL_PAIR[jc], side_sign)
@@ -346,6 +365,16 @@ class TurnIMMOnlineTracker:
         self.step_count = 0
         self.prev_raw_yaw = 0.0
         self.unwrapped_yaw = 0.0
+        self.prev_hip_yaw_1 = 0.0
+        self.prev_hip_yaw_2 = 0.0
+        self.v_d2_hip = 0.0
+        self.prev_raw_sh = 0.0
+        self.unwrapped_sh = 0.0
+        self.prev_sh_yaw_1 = 0.0
+        self.prev_sh_yaw_2 = 0.0
+        self.v_d2_sh = 0.0
+        self.torsion_offset = 0.0
+        self.leg_dcon_hist = [0.25, 0.25, 0.25, 0.25]
 
         # Causal online floor_y (bounded sorted list of stance foot heights) & l_pend accumulator
         self._stance_heights_sorted: list[float] = []
@@ -360,6 +389,18 @@ class TurnIMMOnlineTracker:
         raw_yaw = _raw_pelvis_yaw_frame(joints_t)
         self.prev_raw_yaw = raw_yaw
         self.unwrapped_yaw = raw_yaw
+        self.prev_hip_yaw_1 = raw_yaw
+        self.prev_hip_yaw_2 = raw_yaw
+        self.v_d2_hip = 0.0
+
+        raw_sh = _raw_shoulder_yaw_frame(joints_t)
+        self.prev_raw_sh = raw_sh
+        d0 = ((raw_sh - raw_yaw + np.pi) % (2.0 * np.pi)) - np.pi
+        self.unwrapped_sh = raw_yaw + d0
+        self.prev_sh_yaw_1 = self.unwrapped_sh
+        self.prev_sh_yaw_2 = self.unwrapped_sh
+        self.v_d2_sh = 0.0
+        self.torsion_offset = float(np.clip(d0, -0.35, 0.35))
 
         p0 = joints_t[J_PELVIS]
         x0_p = np.array([p0[0], p0[2], 0.0, 0.0, raw_yaw, 0.0], dtype=np.float64)
@@ -390,22 +431,40 @@ class TurnIMMOnlineTracker:
         self.up_p12 = np.zeros_like(self.up_pos)
         self.up_p22 = np.full_like(self.up_pos, 0.25)
 
+        # Initial 3-joint contralateral inter-leg separation (scalar sqrt)
+        ld0 = 0.0
+        for jl in LEFT_LEG_JOINTS:
+            dc0 = u_obs[jl] - u_obs[CONTRALATERAL_PAIR[jl]]
+            ld0 += float(np.sqrt(dc0[0] * dc0[0] + dc0[1] * dc0[1] + dc0[2] * dc0[2]))
+        ld0 /= 3.0
+        self.leg_dcon_hist = [ld0, ld0, ld0, ld0]
+
         # Lower-limb state dict per joint
         self.limb_state = {}
         for jp, jc, _, _ in self._limb_specs:
             xj0 = np.concatenate([u_obs[jc], np.zeros(3)]).astype(np.float64)
             Pj0 = np.diag([self.sigma_meas ** 2] * 3 + [0.5 ** 2] * 3)
-            bl0 = float(np.linalg.norm(u_obs[jc] - u_obs[jp]))
+            dp0 = u_obs[jc] - u_obs[jp]
+            bl0 = float(np.sqrt(dp0[0] * dp0[0] + dp0[1] * dp0[1] + dp0[2] * dp0[2]))
+            mu0 = np.array([0.5, 0.5], dtype=np.float64)
             self.limb_state[jc] = {
                 "x_m": [xj0.copy(), xj0.copy()],
                 "P_m": [Pj0.copy(), Pj0.copy()],
-                "mu": np.array([0.5, 0.5], dtype=np.float64),
+                "mu": mu0,
                 "bone_len": max(bl0, 0.05),
                 "bone_n": 1,
                 "occ_streak": 0,
                 "reacq_step": 999,
-                "valid_streak": 0,
-                "prev_anat_obs": u_obs[jc].copy(),
+                "reacq_streak": 0,
+                "prev_reacq_obs": u_obs[jc].copy(),
+                "reacq_ld0": ld0,
+                "reacq_lat0": 0.10,
+                "maha_hist": [0.0, 0.0],
+                "innov_hist": [np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)],
+                "state_hist": [
+                    ([xj0.copy(), xj0.copy()], [Pj0.copy(), Pj0.copy()], mu0.copy())
+                    for _ in range(4)
+                ],
             }
 
         rec_pos = joints_t.copy()
@@ -466,12 +525,56 @@ class TurnIMMOnlineTracker:
         self.step_count += 1
         dt = self.dt
 
-        # 1. Causal yaw unwrapping
-        raw_yaw = _raw_pelvis_yaw_frame(joints_t)
-        dyaw = ((raw_yaw - self.prev_raw_yaw + np.pi) % (2.0 * np.pi)) - np.pi
-        self.unwrapped_yaw += dyaw
-        self.prev_raw_yaw = raw_yaw
-        yaw_obs_t = self.unwrapped_yaw
+        # 1. Causal yaw unwrapping + Zero-lag multi-segment hip+shoulder yaw fusion
+        raw_hip = _raw_pelvis_yaw_frame(joints_t)
+        dy_hip = ((raw_hip - self.prev_raw_yaw + np.pi) % (2.0 * np.pi)) - np.pi
+        y_hip = self.unwrapped_yaw + dy_hip
+        self.unwrapped_yaw = y_hip
+        self.prev_raw_yaw = raw_hip
+
+        raw_sh = _raw_shoulder_yaw_frame(joints_t)
+        dy_sh = ((raw_sh - self.prev_raw_sh + np.pi) % (2.0 * np.pi)) - np.pi
+        y_sh = self.unwrapped_sh + dy_sh
+        self.unwrapped_sh = y_sh
+        self.prev_raw_sh = raw_sh
+
+        alpha_v = float(1.0 - np.exp(-dt / 0.15))
+        if self.step_count >= 3:
+            d2_hip = y_hip - 2.0 * self.prev_hip_yaw_1 + self.prev_hip_yaw_2
+            d2_sh = y_sh - 2.0 * self.prev_sh_yaw_1 + self.prev_sh_yaw_2
+            self.v_d2_hip = (1.0 - alpha_v) * self.v_d2_hip + alpha_v * (d2_hip * d2_hip)
+            self.v_d2_sh = (1.0 - alpha_v) * self.v_d2_sh + alpha_v * (d2_sh * d2_sh)
+        self.prev_hip_yaw_2 = self.prev_hip_yaw_1
+        self.prev_hip_yaw_1 = y_hip
+        self.prev_sh_yaw_2 = self.prev_sh_yaw_1
+        self.prev_sh_yaw_1 = y_sh
+
+        alpha_tor = float(1.0 - np.exp(-dt / 2.0))
+        raw_tor = y_sh - y_hip
+        if raw_tor < -0.35:
+            raw_tor = -0.35
+        elif raw_tor > 0.35:
+            raw_tor = 0.35
+        self.torsion_offset = (1.0 - alpha_tor) * self.torsion_offset + alpha_tor * raw_tor
+        y_sh_aligned = y_sh - self.torsion_offset
+
+        kin_floor = (4.0 * dt * dt) ** 2
+        v_hip_ex = max(self.v_d2_hip - kin_floor, 0.0)
+        v_sh_ex = max(self.v_d2_sh - kin_floor, 0.0)
+        deadband_sq = self.yaw_deadband ** 2
+        if v_hip_ex < deadband_sq:
+            yaw_obs_t = y_hip
+            r_yaw_eff = self.r_yaw_base
+            yaw_noise_excess = 0.0
+        else:
+            r_hip_w = max(0.025 ** 2, 12.0 * v_hip_ex)
+            r_sh_w = max(0.075 ** 2, 12.0 * v_sh_ex)
+            w_hip = (1.0 / r_hip_w) / ((1.0 / r_hip_w) + (1.0 / r_sh_w))
+            yaw_obs_t = w_hip * y_hip + (1.0 - w_hip) * y_sh_aligned
+            r_meas_est = (w_hip ** 2) * (3.0 * v_hip_ex) + ((1.0 - w_hip) ** 2) * (0.06 ** 2 + 3.0 * v_sh_ex)
+            r_yaw_eff = float(np.clip(r_meas_est, self.r_yaw_base, 0.11 ** 2))
+            yaw_noise_excess = min(5.0 * v_sh_ex, 0.18 ** 2) if v_sh_ex > deadband_sq else 0.0
+        self.R_pelvis[2, 2] = r_yaw_eff
 
         # 2. Stage 1: Global Pelvis Update
         z_p = np.array([joints_t[J_PELVIS, 0], joints_t[J_PELVIS, 2], yaw_obs_t], dtype=np.float64)
@@ -591,19 +694,16 @@ class TurnIMMOnlineTracker:
             local_covs[UPPER_JOINTS, d + 3, d] = self.up_p12[:, d]
             local_covs[UPPER_JOINTS, d + 3, d + 3] = self.up_p22[:, d]
 
-        # 4. Stage 2: Lower-Limb Articulated 2-Mode IMM + Three-Tier Anti-Swap Gate
+        # 4. Stage 2 Pre-Pass: IMM mixing, prediction, and exact innovation stats across all 6 leg joints
+        pred_cache = {}
         for jp, jc, j_contra, side_sign in self._limb_specs:
             st = self.limb_state[jc]
-            u_par = local_means[jp, :3]
-            z_t = u_obs[jc]
-            u_con = u_obs[j_contra]
             c_t = float(conf_t[jc])
             if c_t < 0.0:
                 c_t = 0.0
             elif c_t > 1.0:
                 c_t = 1.0
 
-            # IMM Mixing
             c_bar = np.maximum(st["mu"] @ self.Pi_limb, 1e-8)
             mu_mix = (st["mu"][:, None] * self.Pi_limb) / c_bar[None, :]
             x0_s, x1_s = st["x_m"][0], st["x_m"][1]
@@ -617,10 +717,8 @@ class TurnIMMOnlineTracker:
                 dx0 = x0_s - xj
                 dx1 = x1_s - xj
                 Pj = m0j * (P0_s + dx0[:, None] * dx0[None, :]) + m1j * (P1_s + dx1[:, None] * dx1[None, :])
-                xp = self.F_limb @ xj
-                Pp = self.F_limb @ Pj @ self.F_limb.T + self.Q_limb[j]
-                x_pred_m.append(xp)
-                P_pred_m.append(Pp)
+                x_pred_m.append(self.F_limb @ xj)
+                P_pred_m.append(self.F_limb @ Pj @ self.F_limb.T + self.Q_limb[j])
 
             cb0, cb1 = float(c_bar[0]), float(c_bar[1])
             x_pred_comb = cb0 * x_pred_m[0] + cb1 * x_pred_m[1]
@@ -630,8 +728,93 @@ class TurnIMMOnlineTracker:
                 cb0 * (P_pred_m[0][:3, :3] + dx0_p[:, None] * dx0_p[None, :])
                 + cb1 * (P_pred_m[1][:3, :3] + dx1_p[:, None] * dx1_p[None, :])
             )
+            r_dyn = (self.sigma_meas ** 2) * float(np.exp(self.gamma_conf * (1.0 - c_t)))
+            S_gate = P_pred_pos + r_dyn * self.I3
+            if yaw_noise_excess > 0.0:
+                ux, uz = float(x_pred_comb[0]), float(x_pred_comb[2])
+                S_gate[0, 0] += (uz * uz) * yaw_noise_excess
+                S_gate[2, 2] += (ux * ux) * yaw_noise_excess
+                S_gate[0, 2] -= (ux * uz) * yaw_noise_excess
+                S_gate[2, 0] -= (ux * uz) * yaw_noise_excess
 
-            # Three-Tier Anti-Swap Gate
+            innov_g = u_obs[jc] - x_pred_comb[:3]
+            _, _, d_maha = _log_mvn_3d_and_inv(innov_g, S_gate)
+            d_self = float(np.sqrt(innov_g[0] * innov_g[0] + innov_g[1] * innov_g[1] + innov_g[2] * innov_g[2]))
+            nis3 = d_maha + st["maha_hist"][0] + st["maha_hist"][1]
+            v3 = innov_g + st["innov_hist"][0] + st["innov_hist"][1]
+            lat_drift3 = float(-side_sign * v3[0])
+            pred_cache[jc] = (
+                c_bar, x_pred_m, P_pred_m, x_pred_comb, P_pred_pos,
+                r_dyn, d_maha, d_self, innov_g, c_t, nis3, lat_drift3,
+            )
+
+        # Whole-leg 3-joint kinematic coherence metrics (coasting-aware asymmetric gate)
+        leg_dcon_obs = 0.0
+        for jl in LEFT_LEG_JOINTS:
+            dl = u_obs[jl] - u_obs[CONTRALATERAL_PAIR[jl]]
+            leg_dcon_obs += float(np.sqrt(dl[0] * dl[0] + dl[1] * dl[1] + dl[2] * dl[2]))
+        leg_dcon_obs /= 3.0
+        leg_dcon_shrink = self.leg_dcon_hist[0] - leg_dcon_obs
+        self.leg_dcon_hist = self.leg_dcon_hist[1:] + [leg_dcon_obs]
+
+        leg_occ_any = {
+            "L": any(self.limb_state[j]["occ_streak"] > 0 for j in LEFT_LEG_JOINTS),
+            "R": any(self.limb_state[j]["occ_streak"] > 0 for j in RIGHT_LEG_JOINTS),
+        }
+        leg_stats = {}
+        for side_id, leg_j, sgn in (("L", LEFT_LEG_JOINTS, 1.0), ("R", RIGHT_LEG_JOINTS, -1.0)):
+            l_nis3 = float(sum(pred_cache[j][10] for j in leg_j) / 3.0)
+            l_maha = float(sum(pred_cache[j][6] for j in leg_j) / 3.0)
+            l_dself = float(sum(pred_cache[j][7] for j in leg_j) / 3.0)
+            l_lat3 = float(sum(pred_cache[j][11] for j in leg_j) / 3.0)
+            l_dcp = 0.0
+            for j in leg_j:
+                dc = u_obs[j] - pred_cache[CONTRALATERAL_PAIR[j]][3][:3]
+                l_dcp += float(np.sqrt(dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2]))
+            l_dcp /= 3.0
+            l_sl = float(sum(sgn * float(u_obs[j, 0]) for j in leg_j) / 3.0)
+            leg_stats[side_id] = (l_nis3, l_maha, l_dself, l_lat3, l_dcp, l_sl)
+
+        lat_floor = max(self.lat_drift_min, 2.0 * self.sigma_meas)
+        leg_swap_trigger = {"L": False, "R": False}
+        leg_collapse_trigger = {"L": False, "R": False}
+        for s_self, s_con in (("L", "R"), ("R", "L")):
+            ln_s, lm_s, lds_s, llat_s, ldcp_s, lsl_s = leg_stats[s_self]
+            ln_c, lm_c, lds_c, _, _, lsl_c = leg_stats[s_con]
+            if not leg_occ_any[s_con]:
+                is_leg_worse = (lds_s > lds_c + 0.015) or (lm_s > lm_c + 4.0) or (ldcp_s < lds_s) or (lsl_s < lsl_c - 0.05)
+                if self.use_tier2 and (leg_dcon_obs < 0.140) and is_leg_worse and (lds_s > 0.020 or lm_s > 6.0 or lsl_s < 0.01):
+                    leg_collapse_trigger[s_self] = True
+                if (
+                    self.use_maha
+                    and (ln_s > self.leg_nis_th)
+                    and (lm_s > 6.0)
+                    and (llat_s > lat_floor)
+                    and (leg_dcon_shrink > 0.006)
+                    and (lm_s > lm_c + 2.5)
+                    and (lds_s > lds_c + 0.004)
+                    and (yaw_noise_excess == 0.0)
+                ):
+                    leg_swap_trigger[s_self] = True
+            else:
+                if self.use_tier2 and (leg_dcon_obs < 0.140) and (lds_s > lds_c + 0.025) and (lsl_s < -0.02):
+                    leg_collapse_trigger[s_self] = True
+
+        # 4b. Stage 2 Update Pass (parent -> child) with Confidence-Free 3-Tier Anti-Swap Gate
+        for jp, jc, j_contra, side_sign in self._limb_specs:
+            st = self.limb_state[jc]
+            st_con = self.limb_state[j_contra]
+            s_self = "L" if side_sign > 0.0 else "R"
+            s_con = "R" if side_sign > 0.0 else "L"
+            c_bar, x_pred_m, P_pred_m, x_pred_comb, P_pred_pos, r_dyn, d_maha_sq, d_self, innov_g, c_t, nis3, lat_drift3 = pred_cache[jc]
+            _, _, _, x_con_pred, _, _, d_maha_con, d_self_con, _, c_con, _, _ = pred_cache[j_contra]
+
+            u_par = local_means[jp, :3]
+            z_t = u_obs[jc]
+            u_con_obs = u_obs[j_contra]
+            u_con_pred = x_con_pred[:3]
+            maha_sq[jc] = d_maha_sq
+
             tier1_fail = c_t < self.conf_thresh
 
             d_par = z_t - u_par
@@ -639,40 +822,105 @@ class TurnIMMOnlineTracker:
             bone_len_ref = st["bone_len"]
             bone_rel_err = abs(obs_bone - bone_len_ref) / max(bone_len_ref, 0.05)
 
+            dc_p = z_t - u_con_pred
+            d_con_pred = float(np.sqrt(dc_p[0] * dc_p[0] + dc_p[1] * dc_p[1] + dc_p[2] * dc_p[2]))
+            dc_o = z_t - u_con_obs
+            d_con_obs = float(np.sqrt(dc_o[0] * dc_o[0] + dc_o[1] * dc_o[1] + dc_o[2] * dc_o[2]))
+            side_lat = side_sign * float(z_t[0])
+            side_lat_con = (-side_sign) * float(u_con_obs[0])
+
             if self.use_tier2:
-                d_con = z_t - u_con
-                contra_dist = float(np.sqrt(d_con[0] * d_con[0] + d_con[1] * d_con[1] + d_con[2] * d_con[2]))
-                medial_cross = (side_sign * float(z_t[0])) < -0.015
-                tier2_fail = (
-                    (bone_rel_err > self.bone_tol_rel)
-                    or (c_t < 0.85 and (contra_dist < self.contra_min_dist or medial_cross))
+                con_j_occ = (st_con["occ_streak"] > 0) or (c_con < 0.85)
+                is_not_clean_self = (d_self > 0.025) or (d_maha_sq > 9.0) or (c_t < 0.85)
+                if not con_j_occ:
+                    is_worse_than_con = (d_self > d_self_con + 0.020) or (d_maha_sq > d_maha_con + 4.0) or (side_lat < side_lat_con - 0.05)
+                else:
+                    is_worse_than_con = (d_self > d_self_con + 0.025) and (side_lat < -0.02)
+                bone_fail = bone_rel_err > self.bone_tol_rel
+                contra_pred_fail = (d_con_pred < self.contra_min_dist) and (d_con_pred < d_self)
+                contra_obs_fail = (d_con_obs < self.contra_min_dist) and ((c_t < 0.85) or (is_worse_than_con and is_not_clean_self))
+                medial_fail = (side_lat < -0.015) and (
+                    (c_t < 0.85)
+                    or (is_not_clean_self and (d_con_obs < 0.13 or d_con_pred < 0.13 or side_lat < -0.065) and ((not con_j_occ) or side_lat < -0.065))
                 )
+                tier2_fail = bone_fail or contra_pred_fail or contra_obs_fail or medial_fail or leg_collapse_trigger[s_self]
             else:
                 tier2_fail = False
 
-            if (not tier1_fail) and (not tier2_fail) and (c_t >= 0.85):
-                dj = z_t - st["prev_anat_obs"]
-                step_jump = float(np.sqrt(dj[0] * dj[0] + dj[1] * dj[1] + dj[2] * dj[2]))
-                if step_jump < (0.08 + 3.0 * self.sigma_meas):
-                    st["valid_streak"] += 1
-                else:
-                    st["valid_streak"] = 1
-                st["prev_anat_obs"] = z_t.copy()
-            else:
-                st["valid_streak"] = 0
+            st["maha_hist"] = [st["maha_hist"][1], min(d_maha_sq, 30.0)]
+            st["innov_hist"] = [st["innov_hist"][1], innov_g.copy()]
 
-            r_dyn = (self.sigma_meas ** 2) * float(np.exp(self.gamma_conf * (1.0 - c_t)))
             if self.use_maha:
-                S_gate = P_pred_pos + r_dyn * self.I3
-                innov_gate = z_t - x_pred_comb[:3]
-                _, _, d_maha_sq = _log_mvn_3d_and_inv(innov_gate, S_gate)
-                maha_sq[jc] = d_maha_sq
-                reacq_unlock = (st["valid_streak"] >= 4) and (c_t >= 0.85) and (not tier2_fail)
-                maha_fail = (d_maha_sq > self.maha_gate_chi2) and (not reacq_unlock)
+                parent_ok = not gated[jp]
+                if (
+                    st["occ_streak"] > 0
+                    and parent_ok
+                    and (c_t >= 0.85)
+                    and (not tier1_fail)
+                    and (not tier2_fail)
+                    and (not leg_swap_trigger[s_self])
+                    and (leg_dcon_obs > 0.155)
+                    and (d_con_obs > 0.130)
+                    and (d_con_pred > self.contra_min_dist + 0.015)
+                    and (bone_rel_err < 0.18)
+                    and (side_lat > -0.005)
+                ):
+                    dj = z_t - st["prev_reacq_obs"]
+                    step_jump = float(np.sqrt(dj[0] * dj[0] + dj[1] * dj[1] + dj[2] * dj[2]))
+                    if st["reacq_streak"] == 0 or step_jump >= (0.08 + 3.0 * self.sigma_meas):
+                        st["reacq_streak"] = 1
+                        st["reacq_ld0"] = leg_dcon_obs
+                        st["reacq_lat0"] = side_lat
+                    else:
+                        if (leg_dcon_obs >= st["reacq_ld0"] - 0.012) and (side_lat >= st["reacq_lat0"] - 0.012):
+                            st["reacq_streak"] += 1
+                        else:
+                            st["reacq_streak"] = 0
+                    st["prev_reacq_obs"] = z_t.copy()
+                else:
+                    st["reacq_streak"] = 0
+
+                reacq_unlock = (
+                    (st["occ_streak"] > 0)
+                    and (st["reacq_streak"] >= self.reacq_unlock_min)
+                    and (c_t >= 0.85)
+                    and (not tier2_fail)
+                    and parent_ok
+                )
+                jump_fail = (d_maha_sq > 30.0) and (d_self > self.jump_floor)
+                if st["occ_streak"] > 0 or gated[jp] or c_t < 0.85:
+                    maha_fail = (d_maha_sq > self.maha_gate_chi2) and (not reacq_unlock)
+                    smooth_entry = False
+                else:
+                    single_medial_fail = (
+                        (nis3 > 32.0)
+                        and (d_maha_sq > 8.0)
+                        and (lat_drift3 > max(0.024, 2.5 * self.sigma_meas))
+                        and (leg_dcon_shrink > 0.006)
+                        and (yaw_noise_excess == 0.0)
+                        and (not leg_occ_any[s_con])
+                    )
+                    maha_fail = jump_fail or leg_swap_trigger[s_self] or single_medial_fail
+                    smooth_entry = (leg_swap_trigger[s_self] or single_medial_fail) and (not jump_fail)
             else:
                 maha_fail = False
+                jump_fail = False
+                smooth_entry = False
 
             if tier1_fail or tier2_fail or maha_fail:
+                # Strictly causal 3-frame pre-drift anchor rollback on smooth ramp-in detection (not instant jumps)
+                if self.use_maha and st["occ_streak"] == 0 and (not jump_fail) and (smooth_entry or (c_t >= 0.85 and leg_collapse_trigger[s_self])):
+                    anc_xm, anc_Pm, anc_mu = st["state_hist"][0]
+                    rb_xm = [xm.copy() for xm in anc_xm]
+                    rb_Pm = [Pm.copy() for Pm in anc_Pm]
+                    for _ in range(3):
+                        for j in range(2):
+                            rb_xm[j] = self.D_coast[j] @ (self.F_limb @ rb_xm[j])
+                            rb_Pm[j] = self.D_coast[j] @ (self.F_limb @ rb_Pm[j] @ self.F_limb.T + self.Q_limb[j]) @ self.D_coast[j].T
+                    x_pred_m = rb_xm
+                    P_pred_m = rb_Pm
+                    c_bar = anc_mu
+
                 st["occ_streak"] += 1
                 gated[jc] = True
                 mu = np.clip(c_bar, 1e-3, 1.0 - 1e-3)
@@ -695,7 +943,7 @@ class TurnIMMOnlineTracker:
                     np.clip(Pp, -1.0, 1.0, out=Pp)
                     st["P_m"][j] = _sym_pd(Pp)
             else:
-                if c_t >= 0.85 and float(conf_t[jp]) >= 0.85 and bone_rel_err < 0.15:
+                if c_t >= 0.85 and float(conf_t[jp]) >= 0.85 and bone_rel_err < 0.15 and (not gated[jp]):
                     st["bone_n"] += 1
                     alpha_b = max(1.0 / st["bone_n"], 0.02)
                     st["bone_len"] = (1.0 - alpha_b) * bone_len_ref + alpha_b * obs_bone
@@ -703,6 +951,9 @@ class TurnIMMOnlineTracker:
                 if st["occ_streak"] > 0:
                     st["reacq_step"] = 0
                     st["occ_streak"] = 0
+                    st["reacq_streak"] = 0
+                    st["maha_hist"] = [0.0, 0.0]
+                    st["innov_hist"] = [np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)]
 
                 if self.ramp_amp > 0.0 and st["reacq_step"] < self.reacq_len:
                     ramp_mult = 1.0 + self.ramp_amp * float(np.exp(-0.75 * st["reacq_step"]))
@@ -731,6 +982,9 @@ class TurnIMMOnlineTracker:
                 mu = np.clip(mu_new, 1e-3, 1.0 - 1e-3)
                 mu /= np.sum(mu)
                 st["mu"] = mu
+                st["state_hist"] = st["state_hist"][1:] + [
+                    ([xm.copy() for xm in st["x_m"]], [Pm.copy() for Pm in st["P_m"]], mu.copy())
+                ]
 
             # Moment-matched combination
             m0, m1 = float(st["mu"][0]), float(st["mu"][1])
