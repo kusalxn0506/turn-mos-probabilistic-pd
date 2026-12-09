@@ -380,6 +380,35 @@ def compute_roc_auc(y_binary: np.ndarray, scores: np.ndarray) -> float:
     return (sum_pos_ranks - 0.5 * n_pos * (n_pos + 1)) / (n_pos * n_neg)
 
 
+def compute_pr_auc(y_binary: np.ndarray, scores: np.ndarray) -> float:
+    """
+    Pure-NumPy exact Area Under the Precision-Recall Curve (Average Precision, AP),
+    handling tied score thresholds identically to scikit-learn's average_precision_score:
+        AP = sum_k (R_k - R_{k-1}) * P_k
+    evaluated at every distinct score threshold in descending order.
+    """
+    y = np.asarray(y_binary, dtype=bool)
+    s = np.asarray(scores, dtype=np.float64)
+    n_pos = int(np.sum(y))
+    if n_pos == 0 or len(y) == 0:
+        return float("nan")
+
+    order = np.argsort(-s, kind="mergesort")
+    s_sorted = s[order]
+    y_sorted = y[order].astype(np.float64)
+
+    distinct = np.where(np.diff(s_sorted) != 0.0)[0]
+    thresh_idx = np.r_[distinct, len(s_sorted) - 1]
+
+    tps = np.cumsum(y_sorted)[thresh_idx]
+    fps = (1 + thresh_idx) - tps
+    prec = tps / np.maximum(tps + fps, 1.0)
+    rec = tps / float(n_pos)
+
+    rec_prev = np.r_[0.0, rec[:-1]]
+    return float(np.sum((rec - rec_prev) * prec))
+
+
 def causal_disturbed_mask(gated_mask: np.ndarray, tail_frames: int = 20) -> np.ndarray:
     """
     100% causal indicator flagging any frame where >=1 lower-limb joint is currently gated
