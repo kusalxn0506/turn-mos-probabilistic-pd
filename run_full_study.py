@@ -37,6 +37,7 @@ from src.mc_mos import (
     propagate_mc_mos,
     compute_empirical_crps,
     compute_roc_auc,
+    compute_pr_auc,
     causal_disturbed_mask,
 )
 from src.corruption import (
@@ -381,6 +382,10 @@ def compute_regime_summary(data: dict, calibrated: bool = True, mask: np.ndarray
     accepted = ~flagged
     res_flip = float(np.mean(imm_flip[accepted]) * 100.0) if np.any(accepted) else 0.0
 
+    raw_flip_rate = float(np.mean(imm_flip))
+    flip_auprc = float(compute_pr_auc(imm_flip, u_score))
+    flip_auprc_lift = float(flip_auprc / raw_flip_rate) if (raw_flip_rate > 0.0 and not np.isnan(flip_auprc)) else float("nan")
+
     return {
         "n_frames": int(n_tot),
         "picp90": float(np.mean(in90) * 100.0),
@@ -395,7 +400,9 @@ def compute_regime_summary(data: dict, calibrated: bool = True, mask: np.ndarray
         "brier_mc": float(np.mean((p_u - y_u) ** 2)),
         "ece": float(ece),
         "flip_auroc": float(compute_roc_auc(imm_flip, u_score)),
-        "raw_flip": float(np.mean(imm_flip) * 100.0),
+        "flip_auprc": flip_auprc,
+        "flip_auprc_lift": flip_auprc_lift,
+        "raw_flip": float(raw_flip_rate * 100.0),
         "safe_flip": res_flip,
         "flag_rate": float(np.mean(flagged) * 100.0),
     }
@@ -668,9 +675,9 @@ def main():
         print("=" * 136)
         print(
             f"{'Regime & Calibration':<31} | {'PICP 90/95':>12} | {'Subj90(SD)':>11} | {'MPIW 90/95':>12} | {'CRPS':>7} | "
-            f"{'Brier (CV->MC)':>15} | {'ECE':>5} | {'AUROC':>6} | {'Flip: Raw->Safe (Flag%)':>23}"
+            f"{'Brier (CV->MC)':>15} | {'ECE':>5} | {'ROC/PR':>11} | {'Flip: Raw->Safe (Flag%)':>23}"
         )
-        print("-" * 136)
+        print("-" * 142)
 
         prob_summary = {}
         for row_name, reg_key, use_cal in (
@@ -687,10 +694,10 @@ def main():
                 f"{s['subj_picp90_mean']:4.1f}({s['subj_picp90_std']:4.1f}) | "
                 f"{s['mpiw90']:4.1f}/{s['mpiw95']:4.1f} cm | {s['crps_cm']:4.2f} cm | "
                 f"{s['brier_cv']:.4f}->{s['brier_mc']:.4f} | {s['ece']:.3f} | "
-                f"{s['flip_auroc']:6.3f} | {s['raw_flip']:4.2f}%->{s['safe_flip']:4.2f}% ({s['flag_rate']:4.1f}%)"
+                f"{s['flip_auroc']:5.3f}/{s['flip_auprc']:5.3f} | {s['raw_flip']:4.2f}%->{s['safe_flip']:4.2f}% ({s['flag_rate']:4.1f}%)"
             )
 
-        print("-" * 136)
+        print("-" * 142)
         f_mask = agg["eval"]["label_is_freezer"]
         for sub_name, m_sub in (("Subgroup: Freezer (Occ+Reacq)", f_mask), ("Subgroup: Non-Freezer (Occ+Re)", ~f_mask)):
             s = compute_regime_summary(agg["eval"], calibrated=True, mask=m_sub)
@@ -700,9 +707,9 @@ def main():
                 f"{s['subj_picp90_mean']:4.1f}({s['subj_picp90_std']:4.1f}) | "
                 f"{s['mpiw90']:4.1f}/{s['mpiw95']:4.1f} cm | {s['crps_cm']:4.2f} cm | "
                 f"{s['brier_cv']:.4f}->{s['brier_mc']:.4f} | {s['ece']:.3f} | "
-                f"{s['flip_auroc']:6.3f} | {s['raw_flip']:4.2f}%->{s['safe_flip']:4.2f}% ({s['flag_rate']:4.1f}%)"
+                f"{s['flip_auroc']:5.3f}/{s['flip_auprc']:5.3f} | {s['raw_flip']:4.2f}%->{s['safe_flip']:4.2f}% ({s['flag_rate']:4.1f}%)"
             )
-        print("=" * 136 + "\n")
+        print("=" * 142 + "\n")
 
         summary_export[tag] = {"deterministic": det_summary, "probabilistic": prob_summary}
 
