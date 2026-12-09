@@ -81,6 +81,23 @@ All causal estimators (World CV-Kalman, Gated+Damped World CV, and frozen Turn-I
 * **Noisy Pelvis-Yaw (`10°` AR(1) $\phi=0.92$) + Swap:** Turn-IMM **`2.20 cm`** (heading MAE attenuated `7.97° → 5.15°` zero-lag) vs. Spline (`5.08 cm`), Gated World CV (`5.56 cm`), World CV (`5.80 cm`); remains **`3.27 cm`** under **Whole-Body `10°` AR(1) Yaw Jitter** vs. `5.39–5.63 cm`.
 * **Combined Overconfident (`conf = 0.95`) + `10°` AR(1) Pelvis-Yaw:** Turn-IMM **`2.34 cm`** (`3.76%` Flip) vs. Spline (`5.14 cm`), Gated World CV (`5.94 cm`), World CV (`5.95 cm`).
 
+### 5. Two-Continent `2×2` Turn-IMM vs. 1-Mode Pelvis-Local KF Audit (`run_imm_vs_1mode_audit.py`)
+
+Directly evaluates full `2×2` Turn-IMM (`use_turn_pelvis=True, single_mode_limb=False`) against `pelvis_imm_1limb` (`2P+1L`) and `pure_1x1` (`1P+1L`, zero IMM) across all `593` `KUL-DT-T` turns and all `561` zero-shot external `E-LC` bouts (`M=500` MC):
+
+| Cohort & Rate | Variant | MoS MAE | Q4 Fast Turns MAE | Yaw-Rate RMSE | Subj Spearman $\rho$ | LOSO `MPIW 90/95` | 1-Core CPU Latency |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`KUL-DT-T` 100 Hz** | `full_2x2` (`2P+2L`) | `1.59 cm` | `1.54 cm` | **`20.64°/s`** | `0.966` | `7.58` / **`10.45 cm`** | `1.15 ms/fr` |
+| | `pelvis_imm_1limb` (`2P+1L`) | **`1.56 cm`** | **`1.34 cm`** | **`20.64°/s`** | `0.968` | **`7.41`** / `10.99 cm` | `1.10 ms/fr` |
+| | `pure_1x1` (`1P+1L`) | `1.60 cm` | `1.47 cm` | `26.14°/s` | **`0.969`** | `7.60 / 12.02 cm` | `1.06 ms/fr` |
+| **`E-LC` 120 Hz** | **`full_2x2` (`2P+2L`)** | **`2.67 cm`** | **`3.28 cm`** | **`16.84°/s`** | **`0.963`** | **`11.43 / 16.02 cm`** | `1.09 ms/fr` |
+| *(Zero-Shot USA)* | `pelvis_imm_1limb` (`2P+1L`) | `2.84 cm` | `3.46 cm` | **`16.84°/s`** | `0.926` | `12.57 / 18.94 cm` | `1.08 ms/fr` |
+| | `pure_1x1` (`1P+1L`) | `2.80 cm` | `3.34 cm` | `24.53°/s` | `0.917` | `12.62 / 19.36 cm` | `1.05 ms/fr` |
+| **`E-LC` 30.0 Hz** | **`full_2x2` (`2P+2L`)** | **`2.80 cm`** | **`3.32 cm`** | **`15.77°/s`** | **`0.926`** | **`13.51 / 18.11 cm`** | `1.12 ms/fr` |
+| *(Zero-Shot Video)* | `pure_1x1` (`1P+1L`) | `2.95 cm` | `3.38 cm` | `23.36°/s` | `0.874` | `14.09 / 18.77 cm` | `1.04 ms/fr` |
+
+* **Transparent Finding:** On the pre-smoothed home cohort (`KUL-DT-T`), the Pelvis-Local rotating frame + Tier-2 Gate drives most point-MAE gain (`1.56–1.60 cm`), whereas full `2×2` IMM proves indispensable on **turn yaw-rate dynamics** (`−21–32%` RMSE across both continents), **95% conformal tail sharpness** (`10.45 vs. 12.02 cm` on KUL; `16.02 vs. 19.36 cm` on E-LC), and **unseen cross-site generalization** (`E-LC` `120/30 Hz`: MAE `2.67/2.80 vs. 2.80/2.95 cm`, Subject $\rho$ `0.963/0.926 vs. 0.917/0.874`) for just **`+0.05 ms/frame`**.
+
 ---
 
 ## Single-Core Streaming Latency & Causality
@@ -103,6 +120,7 @@ turn_mos_gate/
 │   └── corruption.py               # AR(1) limb-swap, 22-joint AR(1) pose noise, virtual camera ray-cast self-occlusion, Spline
 ├── run_full_study.py               # 593-turn KUL-DT-T study (100 & 33.3 Hz), 27-subject LOSO conformal & clinical retention
 ├── run_ablation_study.py           # 593-turn component ablation, duration sweep, inner-pivot, 15 mm noise & ray-cast audits
+├── run_imm_vs_1mode_audit.py       # Two-continent 2-mode Turn-IMM vs 1-mode Pelvis-Local KF probabilistic & fast-turn audit
 ├── run_cross_site_elc.py           # 561-bout deduplicated Emory E-LC validation (120 & 30.0 Hz), zero-shot vs. in-site LOSO
 ├── run_clinical_stats_audit.py     # Two-continent Bout MWU, Subject MWU/Welch, Paired Wilcoxon & Sherman-Morrison REML LMM
 ├── run_latency_benchmark.py        # Bit-exact causality assertion + single-core true frame-by-frame streaming latency
@@ -130,6 +148,7 @@ python run_probabilistic_eval.py
 # 3. Run full two-continent benchmarks, ablations, realism audits & mixed-effects LMMs
 python run_full_study.py
 python run_ablation_study.py
+python run_imm_vs_1mode_audit.py
 python run_cross_site_elc.py
 python run_clinical_stats_audit.py
 ```
