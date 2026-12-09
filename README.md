@@ -64,14 +64,17 @@ All causal estimators (World CV-Kalman, Gated+Damped World CV, and frozen Turn-I
 
 * **Rare-Event AUPRC Transparency:** Because Turn-IMM already keeps raw sign-flips ultra-rare (`0.30%–2.19%` during occlusion; `0.09%–0.32%` visible), a random predictor has AUPRC equal to that tiny positive prevalence (`0.003–0.022`). Exact tie-safe AUPRC confirms **`17–92×` lift** over random prevalence during occlusion and **`101–580×` lift** on visible frames (`E-LC` `30 Hz` visible LOSO: `AUPRC = 0.525`, `580×` lift).
 
-### 3. Clinical Mixed-Effects LMM Inference Protection (`run_clinical_stats_audit.py`)
+### 3. Clinical Mixed-Effects LMM & Paired-17 Within-Subject Inference Audit (`run_clinical_stats_audit.py`)
 
-| Method | `KUL-DT-T` 100 Hz: Freezer vs. Non-Freezer LMM $\beta \pm \text{SE}$ *(LRT $p$)* | `E-LC` 120 Hz: OFF vs. ON Levodopa LMM $\beta \pm \text{SE}$ *(LRT $p$)* | Clinical Audit |
-| :--- | :---: | :---: | :---: |
-| **Ground-Truth** | **`+3.29 ± 1.26 cm`** *($p = 0.0107$, ICC $= 0.45$)* | **`+1.40 ± 0.41 cm`** *($p = 6.65\times 10^{-4}$, ICC $= 0.39$)* | Reference |
-| World CV-Kalman | `+1.04 ± 0.66 cm` *($p = 0.1117$ — **erased**)* | `+0.91 ± 0.51 cm` *($p = 0.0759$ — **erased**)* | **2/2 LOST (Type II)** |
-| Gated+Damped World CV | `+1.01 ± 0.89 cm` *($p = 0.2443$ — **erased**)* | `+1.92 ± 0.70 cm` *($p = 0.0064$, SE $+71\%$)* | **1/2 LOST** |
-| **Turn-IMM (Ours)** | **`+3.52 ± 1.32 cm`** *($p = 0.0095$, ICC $= 0.48$)* | **`+1.70 ± 0.40 cm`** *($p = 2.95\times 10^{-5}$, ICC $= 0.41$)* | **2/2 PRESERVED** |
+| Method | `KUL-DT-T` 100 Hz: Freezer vs. Non-Freezer LMM *(LRT $p$)* | `E-LC` 120 Hz: Full OFF vs. ON LMM *(N=561)* | `E-LC` 120 Hz: Paired-17 Within-Subj LMM *(N=273)* | `E-LC` Paired-17 Drug-Response $\Delta\rho$ / $\Delta\text{MAE}$ *(120 / 30 Hz)* | Clinical Audit |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Ground-Truth** | **`+3.29 ± 1.26 cm`** *($p = 0.0107$, ICC `0.45`)* | **`+1.40 ± 0.41 cm`** *($p = 6.65\times 10^{-4}$)* | **`+1.14 ± 0.40 cm`** *($p = 0.0043$)* | `1.000 / 0.00` \| `1.000 / 0.00 cm` | Reference |
+| Offline Spline\* | `+2.85 ± 1.08 cm` *($p = 0.0099$, `5.0 cm` bias)* | `+1.47 ± 0.45 cm` *($p = 0.0011$)* | `+1.14 ± 0.48 cm` *($p = 0.0165$)* | `0.441 / 1.34` \| `0.520 / 1.39 cm` | Non-Causal / Degraded $\Delta_i$ |
+| World CV-Kalman | `+1.04 ± 0.66 cm` *($p = 0.1117$ — **erased**)* | `+0.91 ± 0.51 cm` *($p = 0.0759$ — **erased**)* | `+0.92 ± 0.56 cm` *($p = 0.1034$ — **erased**)* | **`-0.039` / `2.71`** \| **`-0.022` / `2.45 cm`** | **ALL LOST (Type II)** |
+| Gated+Damped World CV | `+1.01 ± 0.89 cm` *($p = 0.2443$ — **erased**)* | `+1.92 ± 0.70 cm` *($p = 0.0064$, SE `+71%`)* | `+1.99 ± 0.82 cm` *($p = 0.0165$, SE `+107%`)* | **`-0.252` / `4.12`** \| **`+0.054` / `3.44 cm`** | **Type II + 30 Hz Type I** |
+| **Turn-IMM (Ours)** | **`+3.52 ± 1.32 cm`** *($p = 0.0095$, ICC `0.48`)* | **`+1.70 ± 0.40 cm`** *($p = 2.95\times 10^{-5}$)* | **`+1.47 ± 0.40 cm`** *($p = 2.37\times 10^{-4}$)* | **`+0.907` / `0.47`** \| **`+0.870` / `0.65 cm`** | **ALL PRESERVED** |
+
+* **Mundlak Within–Between `E-LC` Decomposition (`18` OFF / `56` ON subjects; `17` paired subjects contributing `273` bouts = `150` OFF / `123` ON):** Ground-truth `E-LC` exhibits **both** a genuine within-subject Levodopa effect ($\beta_{\text{within}} = +1.12 \pm 0.43\text{ cm}, p = 0.0088$ at `120 Hz`; $+1.13\text{ cm}, p = 0.0080$ at `30 Hz`) and a larger between-subject severity gap ($\beta_{\text{between}} = +4.24 \pm 1.32\text{ cm}, p = 0.0018$). World CV-Kalman erases **both** ($\beta_w$ $p=0.082$, $\beta_b$ $p=0.670$; Paired-17 LMM lost at both `120 Hz` $p=0.103$ and `30 Hz` $p=0.068$), and Gated-CV collapses individual patient drug responses ($\Delta_i = \text{OFF}_i - \text{ON}_i$, $\Delta\rho = -0.252 / +0.054$) while fabricating a `30 Hz` paired Wilcoxon false positive ($p=0.023$ vs. Ground-Truth $p=0.548$, whose right-skewed subject-level median is $-0.15\text{ cm}$). Frozen **Turn-IMM preserves both Mundlak components** ($\beta_w = +1.45, p = 6.17\times 10^{-4}$; $\beta_b = +4.49, p = 0.0013$ at `120 Hz`) and individual drug-response fidelity ($\Delta\rho = +0.907$ at `120 Hz`, $+0.870$ at `30 Hz`).
 
 ### 4. Realism & Adversarial Stress Audits Across All 593 `KUL-DT-T` Turns (`run_ablation_study.py`)
 
