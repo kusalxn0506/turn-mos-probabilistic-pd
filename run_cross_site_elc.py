@@ -48,6 +48,7 @@ from src.mc_mos import (
     propagate_mc_mos,
     compute_empirical_crps,
     compute_roc_auc,
+    compute_pr_auc,
     causal_disturbed_mask,
 )
 from src.corruption import (
@@ -479,6 +480,10 @@ def summarize_mode(data: dict, mode_suf: str, mask: np.ndarray | None = None) ->
     acc = ~flagged
     safe_flip = float(np.mean(imm_flip[acc]) * 100.0) if np.any(acc) else 0.0
 
+    raw_flip_rate = float(np.mean(imm_flip))
+    flip_auprc = float(compute_pr_auc(imm_flip, u_sc))
+    flip_auprc_lift = float(flip_auprc / raw_flip_rate) if (raw_flip_rate > 0.0 and not np.isnan(flip_auprc)) else float("nan")
+
     return {
         "n_frames": int(len(y)),
         "picp90": float(np.mean(in90) * 100.0),
@@ -493,7 +498,9 @@ def summarize_mode(data: dict, mode_suf: str, mask: np.ndarray | None = None) ->
         "brier_mc": float(np.mean((p_u - y_u) ** 2)),
         "ece": float(ece),
         "flip_auroc": float(compute_roc_auc(imm_flip, u_sc)),
-        "raw_flip": float(np.mean(imm_flip) * 100.0),
+        "flip_auprc": flip_auprc,
+        "flip_auprc_lift": flip_auprc_lift,
+        "raw_flip": float(raw_flip_rate * 100.0),
         "safe_flip": safe_flip,
         "flag_rate": float(np.mean(flagged) * 100.0),
     }
@@ -689,7 +696,7 @@ def main():
                 f"S90={s['subj_picp90_mean']:4.1f}({s['subj_picp90_std']:4.1f}) | "
                 f"{s['mpiw90']:4.1f}/{s['mpiw95']:4.1f}cm | CRPS={s['crps_cm']:4.2f} | "
                 f"Br {s['brier_cv']:.4f}->{s['brier_mc']:.4f} | ECE={s['ece']:.3f} | "
-                f"AUC={s['flip_auroc']:.3f} | {s['raw_flip']:4.2f}%->{s['safe_flip']:4.2f}% ({s['flag_rate']:4.1f}%)"
+                f"ROC/PR={s['flip_auroc']:.3f}/{s['flip_auprc']:.3f} | {s['raw_flip']:4.2f}%->{s['safe_flip']:4.2f}% ({s['flag_rate']:4.1f}%)"
             )
 
         for ph in sorted(pheno_counts.keys()):
