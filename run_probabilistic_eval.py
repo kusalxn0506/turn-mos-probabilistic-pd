@@ -22,6 +22,7 @@ from src.mc_mos import (
     propagate_mc_mos,
     compute_empirical_crps,
     compute_roc_auc,
+    compute_pr_auc,
     causal_disturbed_mask,
 )
 from src.corruption import (
@@ -105,11 +106,14 @@ def summarize_probabilistic_regime(
     brier_cv = float(np.mean(cv_flip_all))
 
     auroc_flip = compute_roc_auc(imm_flip, u_score_all)
+    auprc_flip = compute_pr_auc(imm_flip, u_score_all)
+    raw_flip_frac = float(np.mean(imm_flip))
+    auprc_lift = float(auprc_flip / raw_flip_frac) if (raw_flip_frac > 0.0 and not np.isnan(auprc_flip)) else float("nan")
 
     flagged = (lo90_all < 0.0) & (hi90_all > 0.0)
     accepted = ~flagged
     flag_rate = float(np.mean(flagged) * 100.0)
-    raw_flip_rate = float(np.mean(imm_flip) * 100.0)
+    raw_flip_rate = float(raw_flip_frac * 100.0)
     residual_flip = float(np.mean(imm_flip[accepted]) * 100.0) if np.any(accepted) else 0.0
 
     return {
@@ -121,6 +125,8 @@ def summarize_probabilistic_regime(
         "brier_mc": brier_mc,
         "brier_cv": brier_cv,
         "auroc_flip": auroc_flip,
+        "auprc_flip": auprc_flip,
+        "auprc_lift": auprc_lift,
         "raw_flip": raw_flip_rate,
         "flag_rate": flag_rate,
         "residual_flip": residual_flip,
@@ -285,9 +291,9 @@ def main():
     print("=" * 126)
     print(
         f"{'Method & Regime':<33} | {'PICP 90/95':>12} | {'MPIW 90/95':>12} | {'CRPS':>7} | "
-        f"{'Brier (CV->MC)':>15} | {'Flip AUROC':>10} | {'Flip: Raw->Safe (Flag%)':>23}"
+        f"{'Brier (CV->MC)':>15} | {'ROC / PR':>11} | {'Flip: Raw->Safe (Flag%)':>23}"
     )
-    print("-" * 126)
+    print("-" * 128)
 
     for label, key, use_c in (
         ("Raw Turn-IMM MC (Visible)", "vis_frames", False),
@@ -303,10 +309,10 @@ def main():
             f"{s['mpiw90']:4.1f}/{s['mpiw95']:4.1f} cm | "
             f"{s['crps_cm']:4.2f} cm | "
             f"{s['brier_cv']:.3f} -> {s['brier_mc']:.3f} | "
-            f"{s['auroc_flip']:10.3f} | "
+            f"{s['auroc_flip']:5.3f}/{s['auprc_flip']:5.3f} | "
             f"{s['raw_flip']:4.1f}% -> {s['residual_flip']:4.1f}% ({s['flag_rate']:4.1f}%)"
         )
-    print("=" * 126)
+    print("=" * 128)
 
     # Select clean, glitch-free illustrative turn where genuine mid-pivot instability occurs
     plot_rec = None
