@@ -41,6 +41,7 @@ from src.imm_filter import reconstruct_turn_aware_imm
 from src.mc_mos import (
     causal_disturbed_mask,
     compute_empirical_crps,
+    compute_pr_auc,
     compute_roc_auc,
     propagate_mc_mos,
 )
@@ -127,6 +128,10 @@ def _summarize_prob_arrays(
     acc = ~flagged
     safe_flip = float(np.mean(flip[acc]) * 100.0) if np.any(acc) else 0.0
 
+    raw_flip_rate = float(np.mean(flip))
+    flip_auprc = float(compute_pr_auc(flip, u_score))
+    flip_auprc_lift = float(flip_auprc / raw_flip_rate) if (raw_flip_rate > 0.0 and not np.isnan(flip_auprc)) else float("nan")
+
     return {
         "n_frames": int(n_tot),
         "picp90": float(np.mean(in90) * 100.0),
@@ -140,7 +145,9 @@ def _summarize_prob_arrays(
         "brier_mc": float(np.mean((p_u - y_u) ** 2)),
         "ece": float(ece),
         "flip_auroc": float(compute_roc_auc(flip, u_score)),
-        "raw_flip": float(np.mean(flip) * 100.0),
+        "flip_auprc": flip_auprc,
+        "flip_auprc_lift": flip_auprc_lift,
+        "raw_flip": float(raw_flip_rate * 100.0),
         "safe_flip": safe_flip,
         "flag_rate": float(np.mean(flagged) * 100.0),
     }
