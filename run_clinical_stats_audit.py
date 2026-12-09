@@ -166,6 +166,96 @@ def fit_random_intercept_lmm(y: np.ndarray, x: np.ndarray, groups: list[str]) ->
     }
 
 
+def fit_mundlak_within_between_lmm(y: np.ndarray, x: np.ndarray, groups: list[str]) -> dict:
+    """
+    Exact Mundlak / Begg-Parides Within-Between Random-Intercept LMM:
+        y_ij = beta_0 + beta_within * (x_ij - x_bar_i) + beta_between * x_bar_i + u_i + eps_ij
+    Separates pure within-subject treatment effect (identified strictly from subjects with both
+    OFF and ON bouts) from between-subject baseline confounding across the full unbalanced cohort.
+    Uses exact closed-form Sherman-Morrison block inverses (REML estimates + ML LRT p-values).
+    """
+    y = np.asarray(y, dtype=np.float64)
+    x = np.asarray(x, dtype=np.float64)
+    N = len(y)
+    g_arr = np.array(groups)
+    uniq = sorted(set(groups))
+    idx_by_g = [np.where(g_arr == g)[0] for g in uniq]
+
+    x_bar = np.zeros(N, dtype=np.float64)
+    for idx in idx_by_g:
+        x_bar[idx] = float(np.mean(x[idx]))
+    x_within = x - x_bar
+
+    def _eval_model(X_mat: np.ndarray, lam: float, reml: bool = False):
+        p = X_mat.shape[1]
+        XtWX = np.zeros((p, p), dtype=np.float64)
+        XtWy = np.zeros(p, dtype=np.float64)
+        ytWy = 0.0
+        logdet_V = 0.0
+        for idx in idx_by_g:
+            ni = len(idx)
+            Xi = X_mat[idx]
+            yi = y[idx]
+            c = lam / (1.0 + ni * lam)
+            logdet_V += np.log(1.0 + ni * lam)
+            sX = np.sum(Xi, axis=0)
+            sy = float(np.sum(yi))
+            XtWX += Xi.T @ Xi - c * np.outer(sX, sX)
+            XtWy += Xi.T @ yi - c * sX * sy
+            ytWy += float(np.dot(yi, yi)) - c * sy * sy
+        beta = np.linalg.solve(XtWX, XtWy)
+        rss = max(ytWy - float(beta @ XtWy), 1e-12)
+        if reml:
+            _, logdet_XtWX = np.linalg.slogdet(XtWX)
+            sigma2 = rss / max(N - p, 1)
+            nll = 0.5 * ((N - p) * np.log(2.0 * np.pi * sigma2) + logdet_V + logdet_XtWX + (N - p))
+        else:
+            sigma2 = rss / N
+            nll = 0.5 * (N * np.log(2.0 * np.pi * sigma2) + logdet_V + N)
+        cov_beta = sigma2 * np.linalg.inv(XtWX)
+        return nll, beta, cov_beta, sigma2
+
+    def _fit(X_mat: np.ndarray, reml: bool = False):
+        res = minimize_scalar(
+            lambda z: _eval_model(X_mat, np.expm1(z), reml=reml)[0],
+            bounds=(0.0, 10.0),
+            method="bounded",
+        )
+        lam_hat = float(np.expm1(res.x))
+        nll0 = _eval_model(X_mat, 0.0, reml=reml)[0]
+        if nll0 <= res.fun:
+            lam_hat = 0.0
+        nll, beta, cov_b, sig2 = _eval_model(X_mat, lam_hat, reml=reml)
+        return nll, beta, cov_b, sig2, lam_hat
+
+    X_full = np.column_stack([np.ones(N), x_within, x_bar])
+    X_no_w = np.column_stack([np.ones(N), x_bar])
+    X_no_b = np.column_stack([np.ones(N), x_within])
+
+    nll_full, _, _, _, _ = _fit(X_full, reml=False)
+    nll_no_w, _, _, _, _ = _fit(X_no_w, reml=False)
+    nll_no_b, _, _, _, _ = _fit(X_no_b, reml=False)
+    lrt_w_stat = max(2.0 * (nll_no_w - nll_full), 0.0)
+    lrt_b_stat = max(2.0 * (nll_no_b - nll_full), 0.0)
+
+    _, beta_r, cov_r, _, lam_r = _fit(X_full, reml=True)
+    bw, seb_w = float(beta_r[1]), float(np.sqrt(cov_r[1, 1]))
+    bb, seb_b = float(beta_r[2]), float(np.sqrt(cov_r[2, 2]))
+    return {
+        "beta_within_cm": bw,
+        "se_within_cm": seb_w,
+        "lrt_within_chi2": float(lrt_w_stat),
+        "lrt_within_p": float(chi2.sf(lrt_w_stat, df=1)),
+        "wald_within_p": float(chi2.sf((bw / max(seb_w, 1e-12)) ** 2, df=1)),
+        "beta_between_cm": bb,
+        "se_between_cm": seb_b,
+        "lrt_between_chi2": float(lrt_b_stat),
+        "lrt_between_p": float(chi2.sf(lrt_b_stat, df=1)),
+        "wald_between_p": float(chi2.sf((bb / max(seb_b, 1e-12)) ** 2, df=1)),
+        "icc": float(lam_r / (1.0 + lam_r)),
+    }
+
+
 def main():
     t0 = time.time()
     j_rest, parents = load_smpl_skeleton("models/smpl/SMPL_NEUTRAL.pkl")
