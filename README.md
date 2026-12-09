@@ -52,14 +52,17 @@ All causal estimators (World CV-Kalman, Gated+Damped World CV, and frozen Turn-I
 
 ### 2. Probabilistic Calibration & Clinical Abstention ($M = 500$ Monte Carlo + LOSO Conformal)
 
-| Cohort & Regime | PICP 90 / 95% | Per-Subj PICP90 | MPIW 90% | Brier *(CV $\to$ MC)* | ECE | Flip AUROC | Flip: Raw $\to$ Safe *(Flag%)* |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `KUL-DT-T` 100 Hz — LOSO Visible | `89.8 / 94.9%` | `88.8 ± 4.9%` | `3.3 cm` | `0.0033 → 0.0024` | `0.002` | `0.942` | `0.30% → 0.06%` (`1.4%`) |
-| `KUL-DT-T` 100 Hz — LOSO Occ+Reacq | `92.6 / 97.2%` | `92.8 ± 4.0%` | `7.6 cm` | `0.0621 → 0.0132` | `0.011` | **`0.974`** | **`1.70% → 0.03%`** (`11.4%`) |
-| `KUL-DT-T` 33.3 Hz — LOSO Occ+Reacq | `92.2 / 96.9%` | `92.4 ± 4.6%` | `8.6 cm` | `0.0577 → 0.0164` | `0.018` | **`0.967`** | **`2.19% → 0.07%`** (`14.0%`) |
-| `E-LC` 120 Hz — Zero-Shot KUL $\to$ E-LC (Occ+Re) | `82.0 / 90.0%` | `81.7 ± 10.7%` | `8.2 cm` | `0.0728 → 0.0024` | **`0.003`** | **`0.996`** | **`0.30% → 0.00%`** (`2.2%`) |
-| `E-LC` 120 Hz — In-Site 57-Subj LOSO (Occ+Re) | **`90.1 / 95.0%`** | `89.3 ± 8.6%` | `11.4 cm` | `0.0728 → 0.0028` | `0.006` | **`0.996`** | **`0.30% → 0.00%`** (`3.9%`) |
-| `E-LC` 30.0 Hz — In-Site 57-Subj LOSO (Occ+Re) | **`90.0 / 95.1%`** | `90.0 ± 7.9%` | `13.5 cm` | `0.0621 → 0.0042` | `0.011` | **`0.994`** | **`0.49% → 0.01%`** (`6.4%`) |
+| Cohort & Regime | PICP 90 / 95% | Per-Subj PICP90 | MPIW 90% | Brier *(CV $\to$ MC)* | ECE | Flip AUROC | Flip AUPRC *(Lift vs. Base)* | Flip: Raw $\to$ Safe *(Flag%)* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `KUL-DT-T` 100 Hz — LOSO Visible | `89.8 / 94.9%` | `88.8 ± 4.9%` | `3.3 cm` | `0.0033 → 0.0024` | `0.002` | `0.942` | `0.302` *(`101×`)* | `0.30% → 0.06%` (`1.4%`) |
+| `KUL-DT-T` 100 Hz — LOSO Occ+Reacq | `92.6 / 97.2%` | `92.8 ± 4.0%` | `7.6 cm` | `0.0621 → 0.0132` | `0.011` | **`0.974`** | **`0.366`** *(`21.6×`)* | **`1.70% → 0.03%`** (`11.4%`) |
+| `KUL-DT-T` 33.3 Hz — LOSO Occ+Reacq | `92.2 / 96.9%` | `92.4 ± 4.6%` | `8.6 cm` | `0.0577 → 0.0164` | `0.018` | **`0.967`** | **`0.376`** *(`17.2×`)* | **`2.19% → 0.07%`** (`14.0%`) |
+| `E-LC` 120 Hz — Zero-Shot KUL $\to$ E-LC (Occ+Re) | `82.0 / 90.0%` | `81.7 ± 10.7%` | `8.2 cm` | `0.0728 → 0.0024` | **`0.003`** | **`0.996`** | **`0.278`** *(`92.1×`)* | **`0.30% → 0.00%`** (`2.2%`) |
+| `E-LC` 120 Hz — In-Site 57-Subj LOSO (Occ+Re) | **`90.1 / 95.0%`** | `89.3 ± 8.6%` | `11.4 cm` | `0.0728 → 0.0028` | `0.006` | **`0.996`** | **`0.276`** *(`91.5×`)* | **`0.30% → 0.00%`** (`3.9%`) |
+| `E-LC` 30.0 Hz — Zero-Shot KUL $\to$ E-LC (Occ+Re) | `81.2 / 89.6%` | `81.3 ± 8.9%` | `9.6 cm` | `0.0621 → 0.0035` | `0.005` | **`0.994`** | **`0.431`** *(`87.1×`)* | **`0.49% → 0.02%`** (`3.5%`) |
+| `E-LC` 30.0 Hz — In-Site 57-Subj LOSO (Occ+Re) | **`90.0 / 95.1%`** | `90.0 ± 7.9%` | `13.5 cm` | `0.0621 → 0.0042` | `0.011` | **`0.994`** | **`0.426`** *(`86.1×`)* | **`0.49% → 0.01%`** (`6.4%`) |
+
+* **Rare-Event AUPRC Transparency:** Because Turn-IMM already keeps raw sign-flips ultra-rare (`0.30%–2.19%` during occlusion; `0.09%–0.32%` visible), a random predictor has AUPRC equal to that tiny positive prevalence (`0.003–0.022`). Exact tie-safe AUPRC confirms **`17–92×` lift** over random prevalence during occlusion and **`101–580×` lift** on visible frames (`E-LC` `30 Hz` visible LOSO: `AUPRC = 0.525`, `580×` lift).
 
 ### 3. Clinical Mixed-Effects LMM Inference Protection (`run_clinical_stats_audit.py`)
 
