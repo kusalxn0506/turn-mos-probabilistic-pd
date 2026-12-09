@@ -139,7 +139,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install numpy scipy matplotlib
 
-# 1. Verify bit-exact causality (0.0 leak) & single-core streaming latency (~1.05 ms/frame)
+# 1. Verify bit-exact causality (0.0 leak) & single-core streaming latency (~1.10 ms/frame)
 python run_latency_benchmark.py
 
 # 2. Generate hero Figure 1 (24-subject strictly causal conformal Hof MoS_ML)

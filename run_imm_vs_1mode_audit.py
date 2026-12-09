@@ -843,6 +843,8 @@ def main():
                 if r is not None:
                     recs.append(r)
         if q25 is None:
+            payload["kul"]["n_turns"] = len(recs)
+            payload["kul"]["n_subjects"] = len({r["subj_id"] for r in recs})
             yr_vals = np.array([r["peak_yr_deg_s"] for r in recs])
             q25 = float(np.percentile(yr_vals, 25))
             q75 = float(np.percentile(yr_vals, 75))
