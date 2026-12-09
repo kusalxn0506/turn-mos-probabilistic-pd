@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.optimize import minimize_scalar
-from scipy.stats import chi2, mannwhitneyu, ttest_ind, ttest_rel, wilcoxon
+from scipy.stats import chi2, mannwhitneyu, spearmanr, ttest_ind, ttest_rel, wilcoxon
 
 from src.kinematics import load_smpl_skeleton
 
@@ -348,36 +348,83 @@ def main():
     subjs_off = {r["subj_id"] for r in elc_med if r["medication"] == "off"}
     subjs_on = {r["subj_id"] for r in elc_med if r["medication"] == "on"}
     paired_subjs = sorted(subjs_off & subjs_on)
-    print(f"E-LC Medication Structure: {len(subjs_off)} OFF, {len(subjs_on)} ON, {len(paired_subjs)} PAIRED subjects.\n")
+    paired_set = set(paired_subjs)
+    elc_paired = [r for r in elc_med if r["subj_id"] in paired_set]
+    n_p_off = sum(1 for r in elc_paired if r["medication"] == "off")
+    n_p_on = sum(1 for r in elc_paired if r["medication"] == "on")
+    print(
+        f"E-LC Medication Structure: {len(subjs_off)} OFF, {len(subjs_on)} ON, "
+        f"{len(paired_subjs)} PAIRED subjects ({len(elc_paired)} bouts: {n_p_off} OFF / {n_p_on} ON).\n"
+    )
 
     for tag, rate_lbl in (("120hz", "120 Hz"), ("30hz", "30.0 Hz")):
-        print("=" * 118)
-        print(f"E-LC CLINICAL AUDIT — OFF vs. ON LEVODOPA ({rate_lbl}, N={len(elc_med)} bouts, {len(paired_subjs)} paired subjects)")
-        print("=" * 118)
-        print(f"{'Method':<14} | {'Bout MWU p':>11} | {'Paired Wilc p':>13} | {'Paired t p':>11} | {'LMM beta ± SE (cm)':>20} | {'LMM LRT p':>10} | {'ICC':>5}")
-        print("-" * 118)
-        results["e_lc"][tag] = {"n_paired_subjects": len(paired_subjs), "n_off_subjects": len(subjs_off), "n_on_subjects": len(subjs_on), "methods": {}}
+        print("=" * 136)
+        print(f"E-LC CLINICAL AUDIT — OFF vs. ON LEVODOPA ({rate_lbl}, Full N={len(elc_med)} bouts | Paired-{len(paired_subjs)} N={len(elc_paired)} bouts)")
+        print("=" * 136)
+        print(
+            f"{'Method':<14} | {'Full LMM β±SE (LRT p)':>28} | {'Paired-17 LMM β±SE (LRT p)':>28} | "
+            f"{'Mundlak β_w / β_b (p_w / p_b)':>32} | {'Wilc p':>7} | {'Δρ vs GT':>8}"
+        )
+        print("-" * 136)
+        results["e_lc"][tag] = {
+            "n_total_med_bouts": len(elc_med),
+            "n_paired_subjects": len(paired_subjs),
+            "n_paired_bouts": len(elc_paired),
+            "n_paired_off_bouts": n_p_off,
+            "n_paired_on_bouts": n_p_on,
+            "n_off_subjects": len(subjs_off),
+            "n_on_subjects": len(subjs_on),
+            "methods": {},
+        }
+
+        gt_p_off = np.array([np.mean([r[tag]["Ground-Truth"] for r in elc_med if r["subj_id"] == s and r["medication"] == "off"]) for s in paired_subjs])
+        gt_p_on = np.array([np.mean([r[tag]["Ground-Truth"] for r in elc_med if r["subj_id"] == s and r["medication"] == "on"]) for s in paired_subjs])
+        gt_delta = gt_p_off - gt_p_on
+
         for m in METHODS:
             y = np.array([r[tag][m] for r in elc_med], dtype=np.float64)
             is_off = np.array([1.0 if r["medication"] == "off" else 0.0 for r in elc_med], dtype=np.float64)
             subjs = [r["subj_id"] for r in elc_med]
 
+            y_p = np.array([r[tag][m] for r in elc_paired], dtype=np.float64)
+            is_off_p = np.array([1.0 if r["medication"] == "off" else 0.0 for r in elc_paired], dtype=np.float64)
+            subjs_p = [r["subj_id"] for r in elc_paired]
+
             _, bout_p = mannwhitneyu(y[is_off == 1], y[is_off == 0], alternative="two-sided")
             p_off = np.array([np.mean([r[tag][m] for r in elc_med if r["subj_id"] == s and r["medication"] == "off"]) for s in paired_subjs])
             p_on = np.array([np.mean([r[tag][m] for r in elc_med if r["subj_id"] == s and r["medication"] == "on"]) for s in paired_subjs])
+            p_delta = p_off - p_on
             _, wilc_p = wilcoxon(p_off, p_on, alternative="two-sided") if len(paired_subjs) >= 5 else (np.nan, np.nan)
             _, pt_p = ttest_rel(p_off, p_on) if len(paired_subjs) >= 5 else (np.nan, np.nan)
+            delta_rho = 1.0 if m == "Ground-Truth" else float(spearmanr(gt_delta, p_delta).statistic)
+            delta_mae = 0.0 if m == "Ground-Truth" else float(np.mean(np.abs(p_delta - gt_delta)))
 
             lmm = fit_random_intercept_lmm(y, is_off, subjs)
+            lmm_paired = fit_random_intercept_lmm(y_p, is_off_p, subjs_p)
+            mundlak = fit_mundlak_within_between_lmm(y, is_off, subjs)
+
             results["e_lc"][tag]["methods"][m] = {
-                "bout_mwu_p": float(bout_p), "paired_wilcoxon_p": float(wilc_p), "paired_t_p": float(pt_p),
-                "paired_diff_off_minus_on_cm": float(np.mean(p_off - p_on)), "lmm": lmm,
+                "bout_mwu_p": float(bout_p),
+                "paired_wilcoxon_p": float(wilc_p),
+                "paired_t_p": float(pt_p),
+                "paired_diff_off_minus_on_cm": float(np.mean(p_delta)),
+                "paired_diff_sd_cm": float(np.std(p_delta, ddof=1)),
+                "paired_diff_median_cm": float(np.median(p_delta)),
+                "paired_diff_iqr_cm": [float(np.percentile(p_delta, 25)), float(np.percentile(p_delta, 75))],
+                "paired_n_positive_off_gt_on": int(np.sum(p_delta > 0.0)),
+                "paired_delta_spearman_vs_gt": delta_rho,
+                "paired_delta_mae_vs_gt_cm": delta_mae,
+                "lmm": lmm,
+                "lmm_paired17": lmm_paired,
+                "lmm_mundlak": mundlak,
             }
             print(
-                f"{m:<14} | {bout_p:11.4g} | {wilc_p:13.4g} | {pt_p:11.4g} | "
-                f"{lmm['beta_cm']:+8.2f} ± {lmm['se_cm']:5.2f} cm | {lmm['lrt_p']:10.4g} | {lmm['icc']:5.2f}"
+                f"{m:<14} | {lmm['beta_cm']:+5.2f}±{lmm['se_cm']:4.2f} ({lmm['lrt_p']:9.3g}) | "
+                f"{lmm_paired['beta_cm']:+5.2f}±{lmm_paired['se_cm']:4.2f} ({lmm_paired['lrt_p']:9.3g}) | "
+                f"{mundlak['beta_within_cm']:+5.2f}/{mundlak['beta_between_cm']:+5.2f} ({mundlak['lrt_within_p']:6.3g}/{mundlak['lrt_between_p']:6.3g}) | "
+                f"{wilc_p:7.4f} | {delta_rho:8.3f}"
             )
-        print("=" * 118 + "\n")
+        print("=" * 136 + "\n")
 
     out_p = Path("outputs/clinical_stats_audit.json")
     with open(out_p, "w") as f:
