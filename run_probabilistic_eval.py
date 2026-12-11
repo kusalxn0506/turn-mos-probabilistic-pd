@@ -30,11 +30,37 @@ from src.corruption import (
     RIGHT_LEG_JOINTS,
     inject_limb_swap_and_lag,
 )
-from run_48hr_gate import select_subject_stratified_trials
 
 warnings.filterwarnings("ignore")
 
 SIGMA_MEAS_CLEAN = 0.0035
+
+
+def select_subject_stratified_trials(turn_trials: list, n_per_group: int = 12) -> list:
+    """Sample 1-2 trials per unique subject (balanced across freezer / nonfreezer cohorts)."""
+    selected = []
+    for target_label in ["freezer", "nonfreezer"]:
+        by_subj = {}
+        for item in turn_trials:
+            if item["label"] == target_label:
+                by_subj.setdefault(item["subj_id"], []).append(item)
+
+        group_picks = []
+        round_idx = 0
+        subj_keys = sorted(by_subj.keys())
+        while len(group_picks) < n_per_group and subj_keys:
+            added_any = False
+            for s_id in subj_keys:
+                if round_idx < len(by_subj[s_id]):
+                    group_picks.append(by_subj[s_id][round_idx])
+                    added_any = True
+                    if len(group_picks) >= n_per_group:
+                        break
+            if not added_any:
+                break
+            round_idx += 1
+        selected.extend(group_picks)
+    return selected
 
 
 def summarize_probabilistic_regime(
