@@ -132,7 +132,11 @@ turn_mos_gate/
 ├── run_clinical_stats_audit.py     # Two-continent Bout MWU, Subject MWU/Welch, Paired Wilcoxon & Sherman-Morrison REML LMM
 ├── run_latency_benchmark.py        # Bit-exact causality assertion + single-core true frame-by-frame streaming latency
 ├── run_probabilistic_eval.py       # 24-subject probabilistic verification & hero Figure 1 generator
-├── outputs/                        # All 300 DPI publication figures and JSON summaries
+├── tests/
+│   └── test_core_pipeline.py       # Offline verification suite (0.0 causality, AUPRC, Mundlak LMM, RFC-8259 JSON; no dataset required)
+├── outputs/                        # All 5 300 DPI publication figures and 6 strict RFC-8259 JSON summaries
+├── requirements.txt                # Minimal dependencies (numpy, scipy, matplotlib)
+├── LICENSE                         # MIT License
 ├── data/                           # [Gitignored] CARE-PD pickles (KUL-DT-T_canonical.pkl, E-LC.pkl)
 └── models/                         # [Gitignored] SMPL_NEUTRAL.pkl under models/smpl/
 ```
@@ -144,7 +148,10 @@ turn_mos_gate/
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install numpy scipy matplotlib
+pip install -r requirements.txt
+
+# 0. Run fast offline verification suite (zero CARE-PD / SMPL files required, ~1-2 s)
+python -m unittest discover -s tests -v
 
 # 1. Verify bit-exact causality (0.0 leak) & single-core streaming latency (~1.10 ms/frame)
 python run_latency_benchmark.py
