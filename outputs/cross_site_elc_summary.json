@@ -336,9 +336,9 @@
         "brier_cv": 0.06594516594516595,
         "brier_mc": 0.00020016277056277056,
         "ece": 0.001296969696969697,
-        "flip_auroc": NaN,
-        "flip_auprc": NaN,
-        "flip_auprc_lift": NaN,
+        "flip_auroc": null,
+        "flip_auprc": null,
+        "flip_auprc_lift": null,
         "raw_flip": 0.0,
         "safe_flip": 0.0,
         "flag_rate": 0.6132756132756133

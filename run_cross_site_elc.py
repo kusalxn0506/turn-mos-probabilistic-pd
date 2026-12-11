@@ -1,4 +1,4 @@
-# Milestone 3.2 (v2.0): Strictly Causal Cross-Site External Validation on Emory Levodopa Challenge (E-LC)
+# Milestone 3.2 (v2.1): Strictly Causal Cross-Site External Validation on Emory Levodopa Challenge (E-LC)
 # Enforces:
 #   - Exact/prefix deduplication across native gravity-aligned E-LC.pkl (160 unique walks, 59 subjects)
 #   - Full 593-trial KUL-DT-T source conformal calibration (all 27 Belgian subjects, M=500)
@@ -791,9 +791,18 @@ def main():
     plt.savefig(fig_d, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
+    def _sanitize_json(obj):
+        if isinstance(obj, dict):
+            return {k: _sanitize_json(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_sanitize_json(v) for v in obj]
+        if isinstance(obj, float) and not np.isfinite(obj):
+            return None
+        return obj
+
     json_d = Path("outputs/cross_site_elc_summary.json")
     with open(json_d, "w") as f:
-        json.dump(export, f, indent=2)
+        json.dump(_sanitize_json(export), f, indent=2, allow_nan=False)
 
     print(f"Saved Figure D -> {fig_d}")
     print(f"Saved JSON     -> {json_d}")
