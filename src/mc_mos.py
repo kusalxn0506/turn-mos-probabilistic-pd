@@ -1,4 +1,4 @@
-# Milestone 2 (v2.0 — Classical Hof Outer-Lateral Monte Carlo Soft-BoS Engine & Streaming Frame API)
+# Milestone 2 (v2.1 — Classical Hof Outer-Lateral Monte Carlo Soft-BoS Engine & Streaming Frame API)
 # Propagates strictly causal Turn-IMM posteriors (M=500 particles) through sample-level
 # logistic foot contact and yaw-invariant Classical Hof (2005/2008) Outer-Lateral MoS_ML.
 # Note: For academic research/informational purposes only; not a medical device.

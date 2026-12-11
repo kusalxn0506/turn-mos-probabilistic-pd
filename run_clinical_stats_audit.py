@@ -1,4 +1,4 @@
-# Reviewer-Proof Clinical Statistics Audit (v2.0 — Classical Hof Outer-Lateral & Strictly Causal)
+# Reviewer-Proof Clinical Statistics Audit (v2.1 — Classical Hof Outer-Lateral, REML & Mundlak LMM)
 # Computes across all 5 methods (Ground-Truth, Spline, CV-Kalman, Gated-CV, Turn-IMM):
 #   1) Bout-level Mann-Whitney U
 #   2) Subject-level tests (KUL-DT-T: 13 Freezers vs 14 Non-Freezers;

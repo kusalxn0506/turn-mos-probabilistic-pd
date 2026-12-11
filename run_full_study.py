@@ -1,4 +1,4 @@
-# Milestone 3 (v2.0): Full-Cohort Strictly Causal KUL-DT-T Clinical Study & 33.3 Hz Video Benchmark
+# Milestone 3 (v2.1): Full-Cohort Strictly Causal KUL-DT-T Clinical Study & 33.3 Hz Video Benchmark
 # Evaluates all 593 turning trials (27 unique subjects: 13 Freezers vs. 14 Non-Freezers) from KUL-DT-T
 # at both native 100 Hz and 3x-downsampled 33.3 Hz clinical video rate under Classical Hof (2005/2008)
 # Outer-Lateral MoS_ML, 100% strictly causal online estimation, M=500 Monte Carlo Soft-BoS propagation,

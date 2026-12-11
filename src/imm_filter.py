@@ -1,4 +1,4 @@
-# Milestone 1/2 (v2.0 — 100% Strictly Causal Streaming Turn-Aware IMM Engine)
+# Milestone 1/2 (v2.1 — 100% Strictly Causal Hardened Streaming Turn-Aware IMM Engine)
 # Architecture:
 #   - True frame-by-frame online tracker `TurnIMMOnlineTracker.step(joints_t, conf_t)`
 #   - ZERO non-causal operations (no filtfilt, no future finite-diff, no whole-clip peeking)

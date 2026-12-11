@@ -1,4 +1,4 @@
-# Milestone 3.3 (v2.0): Single-Core True Frame-by-Frame Streaming Latency & Causality Verification
+# Milestone 3.3 (v2.1): Single-Core True Frame-by-Frame Streaming Latency & Causality Verification
 # Verifies bit-exact causality invariance (0.0 future leakage) and measures exact single-frame
 # online streaming latency (TurnIMMOnlineTracker.step + propagate_mc_mos_frame + conformal gate).
 

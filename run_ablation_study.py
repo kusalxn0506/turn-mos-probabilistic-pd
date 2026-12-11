@@ -1,4 +1,4 @@
-# Milestone 3.1 (v2.0): Complete Strictly Causal Ablation, Duration, Realism & Sensitivity Suite
+# Milestone 3.1 (v2.1): Complete Strictly Causal Ablation, Duration, Realism & Adversarial Suite
 # Runs across all 593 KUL-DT-T turning trials (27 unique subjects) directly invoking src/imm_filter.py:
 #   - Table 3: Component Ablation (incl. 1-Mode Limb KF + Strong Gated/Damped World CV-Kalman)
 #   - Table 4: Occlusion Duration Sweep (0.25 s, 0.50 s, 0.75 s)
