@@ -24,7 +24,7 @@
 
 > **Without turn-aware kinematic filtering, mid-turn self-occlusion doesn't just add noise — it literally erases real clinical findings across two continents.**
 
-Markerless 3D pose estimation is usually evaluated by spatial joint error (**MPJPE**). Dynamic balance during turning, however, scales directly with **Center of Mass velocity** through Hof's outer-lateral Margin of Stability ($\text{XCoM}_t = \mathbf{c}_t + \dot{\mathbf{c}}_t / \omega_0$).
+Markerless 3D pose estimation is usually evaluated by spatial joint error (**MPJPE**). Dynamic balance during turning, however, scales directly with **Center of Mass velocity** through Hof's outer-lateral Margin of Stability ($`\text{XCoM}_t = \mathbf{c}_t + \dot{\mathbf{c}}_t / \omega_0`$).
 
 When a patient with Parkinson's disease executes a 180° turn in front of a single camera, one leg passes behind the other and monocular pose estimators momentarily swap left and right limbs. Across **1,154 Parkinsonian turning bouts and 84 unique subjects across two continents** (`KUL-DT-T`, Belgium and `E-LC`, USA via CARE-PD), standard causal Kalman filters ingest that deceptive swap as a `22–48 cm/s` CoM velocity spike — collapsing subject stability rankings (`ρ = 0.25–0.35`) and **erasing statistically significant clinical effects** on both continents (`KUL-DT-T` Freezer vs. Non-Freezer LMM `p = 0.112`; `E-LC` OFF vs. ON Levodopa LMM `p = 0.076`).
 
@@ -303,4 +303,4 @@ If you build on this code or benchmark findings, please cite:
 
 **Acknowledgments:** Benchmarks are evaluated on the `KUL-DT-T` and `E-LC` cohorts provided via the **CARE-PD** repository ([vida-adl/CARE-PD](https://huggingface.co/datasets/vida-adl/CARE-PD)) using the **SMPL** body model.
 
-> **Clinical Disclaimer:** This codebase is developed strictly for academic computational biomechanics research. Model-derived Margin of Stability distributions and boundary-crossing probabilities $\hat{P}(\text{MoS}_{ML} < 0 \mid \mathbf{z}_{1:t})$ reflect kinematic uncertainty and are **not** clinical fall-risk diagnoses or medical advice.
+> **Clinical Disclaimer:** This codebase is developed strictly for academic computational biomechanics research. Model-derived Margin of Stability distributions and boundary-crossing probabilities $`\hat{P}(\text{MoS}_{ML} < 0 \mid \mathbf{z}_{1:t})`$ reflect kinematic uncertainty and are **not** clinical fall-risk diagnoses or medical advice.
