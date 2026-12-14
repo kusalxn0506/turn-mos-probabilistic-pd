@@ -8,8 +8,8 @@
 [![Pure NumPy / SciPy](https://img.shields.io/badge/Core-Pure%20NumPy%20%2F%20SciPy-013243?logo=numpy&logoColor=white)](https://numpy.org/)
 [![CARE-PD Benchmark](https://img.shields.io/badge/CARE--PD-1%2C154%20Turns%20%7C%2084%20Subjects-16a34a)](https://huggingface.co/datasets/vida-adl/CARE-PD)
 [![Causality Verified](https://img.shields.io/badge/Causality-Bit--Exact%200.0%20Leak-059669)](#benchmarks--full-statistical-audit)
-[![Throughput](https://img.shields.io/badge/1--Core%20CPU-907%20Hz%20(30.2x%20RT)-6d28d9)](#benchmarks--full-statistical-audit)
-[![Offline Tests](https://img.shields.io/badge/Offline%20Tests-6%2F6%20Passing-2563eb)](#quickstart)
+[![Throughput](https://img.shields.io/badge/1--Core%20CPU-892%20Hz%20(29.7x%20RT)-6d28d9)](#benchmarks--full-statistical-audit)
+[![Offline Tests](https://img.shields.io/badge/Offline%20Tests-8%2F8%20Passing-2563eb)](#quickstart)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b)](LICENSE)
 
 *By **SWM Kusal Nirmala** · [Portfolio](https://kusalnirmala.pages.dev/)*
@@ -22,20 +22,21 @@
 
 ## Why This Matters
 
-> **Without turn-aware kinematic filtering, mid-turn self-occlusion doesn't just add noise — it literally erases real clinical findings across two continents.**
+> **Without turn-aware kinematic filtering, mid-turn self-occlusion doesn't just add noise — during the pivotal turning window it collapses subject rankings and erases or distorts real mixed-effects clinical findings across two continents.**
 
-Markerless 3D pose estimation is usually evaluated by spatial joint error (**MPJPE**). Dynamic balance during turning, however, scales directly with **Center of Mass velocity** through Hof's outer-lateral Margin of Stability ($`\text{XCoM}_t = \mathbf{c}_t + \dot{\mathbf{c}}_t / \omega_0`$).
+Markerless 3D pose estimation is usually evaluated by spatial joint error (**MPJPE**). Dynamic balance during turning, however, scales directly with **Center of Mass velocity** through Hof's outer-lateral Margin of Stability ($\mathrm{XCoM}_t = \mathbf{c}_t + \dot{\mathbf{c}}_t / \omega_0$).
 
-When a patient with Parkinson's disease executes a 180° turn in front of a single camera, one leg passes behind the other and monocular pose estimators momentarily swap left and right limbs. Across **1,154 Parkinsonian turning bouts and 84 unique subjects across two continents** (`KUL-DT-T`, Belgium and `E-LC`, USA via CARE-PD), standard causal Kalman filters ingest that deceptive swap as a `22–48 cm/s` CoM velocity spike — collapsing subject stability rankings (`ρ = 0.25–0.35`) and **erasing statistically significant clinical effects** on both continents (`KUL-DT-T` Freezer vs. Non-Freezer LMM `p = 0.112`; `E-LC` OFF vs. ON Levodopa LMM `p = 0.076`).
+When a patient with Parkinson's disease executes a 180° turn in front of a fixed camera, one leg passes behind the other and pose estimators can momentarily swap left and right limbs. Across **1,154 optical-MoCap turning bouts and 84 unique subjects across two continents** (`KUL-DT-T`, Belgium and external `E-LC`, USA via CARE-PD), a strictly causal World Constant-Velocity (CV) Kalman filter ingests mid-pivot swaps as `22.0–26.1 cm/s` re-acquisition CoM velocity spikes (`47.6 cm/s` for non-causal offline splines) — collapsing subject stability rankings (`ρ = 0.256–0.456`) and erasing mixed-effects clinical associations inside the `0.7 s` occlusion window (`KUL-DT-T` Freezer vs. Non-Freezer LMM `p = 0.112`; `E-LC` 120 Hz Full `p = 0.068`, Paired-17 `p = 0.092`). Even steelmanned **Mahalanobis-Gated+Damped World CV** drifts off curved turns in World coordinates, erasing `KUL-DT-T` (`p = 0.199`), inflating `E-LC` slopes `3.1–4.5×`, and suffering `7/40` catastrophic lockouts on real rendered-video MediaPipe pose detections.
 
 ### At-a-Glance Impact
 
-| Evaluation Dimension | Deterministic Baseline *(World CV-Kalman)* | Proposed **Turn-IMM + Conformal MC** |
+| Evaluation Dimension | Deterministic Baselines *(World CV / Maha-Gated CV)* | Proposed **Turn-IMM + Conformal MC** |
 | :--- | :--- | :--- |
-| **Outer-Lateral MoS<sub>ML</sub> Error** *(2 Continents, 4 Rates)* | `5.07 – 7.77 cm` | **`1.59 – 2.80 cm`** *(−60% to −70%)* |
-| **Subject Ranking & Paired Drug-Response Fidelity** | `ρ = 0.25 – 0.46` · Paired `Δρ = −0.04` | **`ρ = 0.93 – 0.97`** · Paired **`Δρ = +0.91`** |
-| **Mixed-Effects Clinical Findings** *(Belgium & USA)* | **Erased** (`p = 0.112` KUL · `p = 0.076` E-LC) | **Preserved** (`p = 0.0095` KUL · `p = 3.0×10⁻⁵` E-LC) |
-| **Safety, Causality & Single-Core Speed** | `6.2% – 10.1%` silent flips · No uncertainty | **`0.00% – 0.07%` safe flips** · **`1.10 ms/fr` (`907 Hz`)** · `0.0` leak |
+| **Occluded Turning MoS<sub>ML</sub> Error** *(2 Continents, 4 Rates)* | `5.07 – 7.75 cm` *(CV)* · `4.61 – 5.98 cm` *(GCV)* | **`1.59 – 2.80 cm`** *(−61% to −70% vs. CV)* |
+| **Subject Ranking & Paired Drug-Response Fidelity** | `ρ = 0.256 – 0.456` · `0.7 s` Paired `Δρ = −0.002` | **`ρ = 0.926 – 0.966`** · Paired **`Δρ = +0.870 – 0.963`** |
+| **Mid-Pivot (`0.7 s`) Mixed-Effects LMM** *(KUL / E-LC)* | **Erased / Inflated** (`p = 0.112 / 0.199` KUL) | **Preserved** (`p = 0.0095` KUL · `p = 2.5×10⁻⁵` E-LC) |
+| **Clean-Turn False Gating & `±20%` Sensitivity** | World Maha lockouts (`7/40` on 1-Cam MediaPipe) | **`0.00%` narrow-stance FP** · `±0.10 cm` (`±20%` sweep) |
+| **Calibration, Causality & Single-Core Speed** | No uncertainty (`6.2%–10.1%` silent flips) | **`0.00% – 0.07%` safe flips** · `BSS +0.47–0.75` · **`1.12 ms/fr` (`892 Hz`)** |
 
 ---
 
@@ -45,16 +46,16 @@ Every component is **100% strictly causal** (frame-by-frame streaming with bit-e
 
 ```mermaid
 flowchart LR
-    A["1. Monocular 3D Pose<br/>(Frame t only, 22 SMPL Joints)"] --> B["2. Pelvis-Local Turn-IMM<br/>(2P + 2L Modes · Zero-Lag Yaw Fusion<br/>+ 3-Tier Confidence-Free Anti-Swap Gate)"]
-    B --> C["3. Vectorized M=500<br/>Monte Carlo Soft-BoS<br/>(Causal Floor and Pendulum → Hof MoS_ML)"]
-    C --> D["4. Regime-Conditional<br/>Split Conformal Gate<br/>(Zero-Straddling Abstention)"]
+    A["1. 3D Pose Stream<br/>(Frame t only, 22 SMPL Joints)"] --> B["2. Pelvis-Local Turn-IMM<br/>(2P + 2L Modes · Zero-Lag Yaw Fusion<br/>+ Innovation-Coupled 3-Tier Anti-Swap Gate)"]
+    B --> C["3. Vectorized M=500<br/>Monte Carlo Soft-BoS<br/>(3.0s Causal Floor & Pendulum → Hof MoS_ML)"]
+    C --> D["4. Cluster-Weighted<br/>Split Conformal Gate<br/>(Zero-Straddling Abstention)"]
     D --> E["Safe Clinical MoS_ML<br/>or Flagged Uncertain Frame"]
 ```
 
-1. **Pelvis-Local Rotating Frame + Zero-Lag Yaw Fusion:** Separates whole-body turning rotation from relative limb swing so curved 180° trajectories stop fighting linear constant-velocity filters — even under `10°` AR(1) pelvis-yaw jitter.
-2. **Two-Stage `2×2` Turn-IMM + 3-Tier Confidence-Free Anti-Swap Gate:** Switches dynamically between straight/pivot pelvis modes and stance/swing limb modes while a contralateral-directed whole-leg CUSUM + anatomical/Mahalanobis gate rejects swaps even when the pose estimator reports a flat `conf = 0.95`.
-3. **Vectorized `M = 500` Monte Carlo Soft-BoS Engine:** Propagates full filter state covariance through causal floor height, causal pendulum length, and Hof's outer-lateral Margin of Stability to produce calibrated instability probabilities `P(MoS_ML < 0)`.
-4. **Regime-Conditional Split Conformal Abstention:** Guarantees `90% / 95%` finite-sample coverage and flags zero-straddling frames before silent stability sign-flips can corrupt downstream clinical inference.
+1. **Pelvis-Local Rotating Frame + Zero-Lag Yaw Fusion:** Separates whole-body turning rotation from relative limb swing with exact rigid-body transport velocity — even under `10°` AR(1) pelvis-yaw jitter.
+2. **Two-Stage `2×2` Turn-IMM + Innovation-Coupled 3-Tier Anti-Swap Gate:** Switches dynamically between straight/pivot pelvis modes and stance/swing limb modes while requiring kinematic innovation anomaly for high-confidence (`c >= 0.85`) medial/contralateral gating (`0.00%` false gating on clean narrow stances across both cohorts) and running a whole-leg contralateral CUSUM + 3-frame pre-drift rollback to defeat flat `conf = 0.95` swaps.
+3. **Vectorized `M = 500` Monte Carlo Soft-BoS Engine:** Propagates full filter posterior covariance through the exact 12-segment de Leva (1996) → 22-joint linear CoM map, sampling-rate invariant `3.0 s` causal floor buffer, and Classical Hof outer-lateral MoS<sub>ML</sub> to emit calibrated instability probabilities `P(MoS_ML < 0)`.
+4. **Equal-Subject-Weight Cluster-Weighted LOSO Conformal Abstention:** Accounts for subject-level clustering (Dunn et al., 2023) to hit `89.8%–90.0%` subject-averaged coverage across both MoCap cohorts and `89.6%–90.0%` on a blind 40-subject off-the-shelf MediaPipe video benchmark, flagging zero-straddling frames before silent stability sign-flips corrupt downstream decisions.
 
 ---
 
@@ -64,31 +65,37 @@ flowchart LR
 
 ![Strictly Causal Conformal Hof Outer-Lateral MoS](outputs/mc_probabilistic_mos.png)
 
-*During normal visible walking, Hof's outer-lateral MoS<sub>ML</sub> stays positive with tight 90%/95% conformal bands and zero false flags. Across the `0.50 s` mid-pivot limb-swap occlusion (red shading), Causal CV-Kalman (dotted orange) plunges 20+ cm off ground truth, whereas strictly causal **Turn-IMM** (green) preserves the trajectory, expands uncertainty cleanly, and triggers the amber abstention gate only at genuine boundary transitions.*
+*Across the `0.50 s` mid-pivot limb-swap occlusion (red shading), Causal CV-Kalman (dotted orange) plunges 20+ cm off ground truth, whereas strictly causal **Turn-IMM** (green) preserves the trajectory, widens its 90%/95% conformal bands, and triggers amber abstention flags solely around genuine boundary transitions (`0.7%` visible clip flags; `1.3%` across `KUL-DT-T`).*
 
 ### 2. Clinical Ranking Retention & Video-Rate Robustness (`KUL-DT-T`, `N = 593` Turns)
 
 ![Subject-Level Clinical Retention and Frame-Rate Robustness](outputs/study_clinical_retention.png)
 
-*Left: Across all 27 `KUL-DT-T` subjects, Turn-IMM preserves individual turning stability nearly on the identity line (`ρ = 0.966`, `MAE = 0.73 cm`) while CV-Kalman collapses (`ρ = 0.350`, `MAE = 6.30 cm`). Right: Accuracy holds seamlessly from `100 Hz` MoCap (`1.59 cm`) down to `33.3 Hz` clinical video (`1.84 cm`).*
+*Left: Across all 27 `KUL-DT-T` subjects, Turn-IMM preserves individual turning stability near the identity line (`ρ = 0.966`, `MAE = 0.73 cm`) while CV-Kalman collapses (`ρ = 0.350`, `MAE = 6.30 cm`). Right: Accuracy holds from `100 Hz` MoCap (`1.59 cm`) down to `33.3 Hz` clinical video (`1.83 cm`).*
 
-### 3. Frozen Two-Continent Generalization (`KUL-DT-T` Belgium → `E-LC` USA, `N = 1,154` Turns)
+### 3. External Cross-Site Transfer (`KUL-DT-T` Belgium → `E-LC` USA, `N = 1,154` Turns)
 
 ![Two-Continent Generalization and Zero-Shot Reliability](outputs/cross_site_elc_validation.png)
 
-*Without re-tuning a single parameter, frozen Turn-IMM transfers from Belgium (`KUL-DT-T`) to 57 unseen US participants (`E-LC`, 561 turns) across both `120 Hz` (`2.67 vs. 7.77 cm`) and `30.0 Hz` (`2.80 vs. 7.10 cm`) with `ECE = 0.003–0.006` probabilistic calibration.*
+*Transferred from Belgium (`KUL-DT-T`) to 57 US participants (`E-LC`, 561 turns) without site-specific parameter re-tuning across `120 Hz` (`2.66 vs. 7.75 cm`) and `30.0 Hz` (`2.80 vs. 7.11 cm`), with `ECE = 0.0026–0.0053` and `AUROC = 0.995–0.996`.*
 
 ### 4. Probabilistic Reliability & Safety Abstention (`KUL-DT-T`, LOSO Conformal)
 
 ![Calibration Reliability Diagram and Risk-Coverage Curve](outputs/study_calibration_and_abstention.png)
 
-*Monte Carlo + Leave-One-Subject-Out (LOSO) conformal probabilities closely track perfect calibration (`ECE = 0.011` at `100 Hz`) and drive silent decision-flip rates down from `6.21%` (CV-Kalman) to `0.03%–0.07%` via selective abstention.*
+*Monte Carlo + LOSO conformal probabilities closely track empirical boundary exceedance (`ECE = 0.0105`, `BSS = +0.687` at `100 Hz`) and suppress silent decision flips from `6.21%` (CV-Kalman) down to `0.03%–0.06%` via selective abstention.*
 
 ### 5. Component Ablation & Occlusion Duration Scaling (`0.25 s → 0.75 s`)
 
 ![Component Ablation and Occlusion Duration Stress Sweep](outputs/study_ablation_and_duration.png)
 
-*Left: Removing the anti-swap or anatomical gate causes error to jump from `1.59 cm` to `4.74–4.78 cm`. Right: Turn-IMM maintains a `2.2–4.9×` error reduction across short (`0.25 s`), standard (`0.50 s`), and prolonged (`0.75 s`) mid-pivot occlusions.*
+*Left: Removing the Tier-2 gate (`4.72 cm`) or switching to World coordinates (`4.61–5.38 cm`) collapses accuracy. Right: Steelmanned Mahalanobis-Gated World CV improves on CV-Kalman at `0.25–0.50 s` (`2.05 → 4.61 cm`) before diverging at `0.75 s` (`8.17 cm`) due to straight-line world-coasting lockouts, whereas Turn-IMM scales smoothly (`0.90 → 1.59 → 2.87 cm`).*
+
+### 6. Post-Freeze Blind Rendered-Video + MediaPipe Heavy Benchmark (`N = 40` Untouched Subjects)
+
+![Post-Freeze Blind Rendered-Video MediaPipe Heavy Benchmark](outputs/rendered_pose_benchmark.png)
+
+*Pre-registered, post-freeze blind test (`src/imm_filter.py` frozen at commit `27eb262`) on 40 completely untouched subjects (`20` KUL @ `33.3 Hz`, `20` E-LC @ `30.0 Hz`, `5,290` uniform-clothing SMPL frames, zero synthetic corruption) processed by off-the-shelf Google **MediaPipe `PoseLandmarker Heavy`**. Left: Natural profile self-occlusion during 180° turns. Center: World-frame Maha-Gated CV suffers `7/40` catastrophic lockouts (`12.85 cm`) on 1-Cam monocular PnP while frozen Turn-IMM has `0/40` explosions. Right: Equal-subject-weight LOSO conformal calibration hits `89.6% / 90.0%` coverage, slashes 2-Cam silent flips `3.1×` (`0.68% → 0.22%`, `AUROC = 0.940`), and automatically flags `35.0%` of 1-Cam monocular frames (`MPIW90 = 36.0 cm`, `BSS = −0.124`) as clinically under-constrained.*
 
 ---
 
@@ -96,14 +103,14 @@ flowchart LR
 
 ### Headline Summary Across Two Continents & Four Sampling Rates
 
-| Cohort & Sampling Rate | Turns / Subj | World CV-Kalman MoS<sub>ML</sub> MAE (`ρ`) | **Turn-IMM** MoS<sub>ML</sub> MAE (`ρ`) | Safe Flip% *(Raw → Guarded)* | Clinical LMM Verdict |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`KUL-DT-T` 100 Hz** *(Belgium MoCap)* | `593 / 27` | `5.38 cm` (`0.350`) | **`1.59 cm`** (**`0.966`**) | `1.70% →` **`0.03%`** | Preserved (`p = 0.0095` vs. CV `0.112`) |
-| **`KUL-DT-T` 33.3 Hz** *(Belgium Video)* | `593 / 27` | `5.07 cm` (`0.456`) | **`1.84 cm`** (**`0.934`**) | `2.19% →` **`0.07%`** | Preserved (`p = 0.0107` vs. CV `0.079`) |
-| **`E-LC` 120 Hz** *(USA MoCap, Frozen)* | `561 / 57` | `7.77 cm` (`0.250`) | **`2.67 cm`** (**`0.963`**) | `0.30% →` **`0.00%`** | Preserved (`p = 3.0×10⁻⁵` vs. CV `0.076`) |
-| **`E-LC` 30.0 Hz** *(USA Video, Frozen)* | `561 / 57` | `7.10 cm` (`0.307`) | **`2.80 cm`** (**`0.926`**) | `0.49% →` **`0.01%`** | Preserved (`p = 0.0069` vs. CV `0.068`*) |
+| Cohort & Sampling Rate | Turns / Subj | World CV-Kalman MoS<sub>ML</sub> MAE (`ρ`) | Maha-Gated CV MoS<sub>ML</sub> MAE (`ρ`) | **Turn-IMM** MoS<sub>ML</sub> MAE (`ρ`) | Safe Flip% *(Raw → Guarded)* | `0.7 s` Clinical LMM Verdict |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`KUL-DT-T` 100 Hz** *(Belgium MoCap)* | `593 / 27` | `5.38 cm` (`0.350`) | `4.61 cm` (`0.093`) | **`1.59 cm`** (**`0.966`**) | `1.70% →` **`0.03%`** | Preserved (`p = 0.0095` vs. CV `0.112`) |
+| **`KUL-DT-T` 33.3 Hz** *(Belgium Video)* | `593 / 27` | `5.07 cm` (`0.456`) | `5.93 cm` (`0.038`) | **`1.83 cm`** (**`0.937`**) | `2.12% →` **`0.06%`** | Preserved (`p = 0.0106` vs. CV `0.079`) |
+| **`E-LC` 120 Hz** *(USA External)* | `561 / 57` | `7.75 cm` (`0.256`) | `5.27 cm` (`0.553`) | **`2.66 cm`** (**`0.963`**) | `0.29% →` **`0.00%`** | Preserved (`p = 2.5×10⁻⁵` vs. CV `0.068`) |
+| **`E-LC` 30.0 Hz** *(USA External)* | `561 / 57` | `7.11 cm` (`0.302`) | `5.98 cm` (`0.463`) | **`2.80 cm`** (**`0.926`**) | `0.50% →` **`0.01%`** | Preserved (`p = 0.0074` vs. CV `0.063`*) |
 
-*\*Paired-17 within-subject `E-LC` LMM at `30.0 Hz`.*
+*\*Paired-17 within-subject `E-LC` LMM at `30.0 Hz` (note: CV-Kalman retains `E-LC` Full `30 Hz` at `p = 0.0281` while losing Paired-17 `p = 0.063` and individual response `Δρ = −0.020`).*
 
 ---
 
@@ -112,109 +119,143 @@ flowchart LR
 
 <br>
 
-All causal estimators use bit-exact zero future leakage (`0.0` max diff under `+99 m` future perturbation), causal 5th-percentile floor height, causal pendulum length, and identical Classical Hof (2005/2008) Outer-Lateral MoS<sub>ML</sub>.
+All causal estimators use bit-exact zero future leakage (`0.0` max diff under `+99 m` future perturbation), sampling-rate invariant `3.0 s` causal floor height, causal pendulum length, and Classical Hof (2005/2008) Outer-Lateral MoS<sub>ML</sub>.
 
 | Cohort & Rate | Method | Occ MPJPE | CoM Vel RMSE *(Occ / Reacq)* | Hof MoS<sub>ML</sub> MAE | Flip% *(Occ / Reacq)* | Subject `ρ` / MAE |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`KUL-DT-T` 100 Hz** *(593 turns, 27 subj)* | Offline Spline* | `187.4 mm` | `32.8 / 47.6 cm/s` | `4.41 cm` | `7.96% / 1.66%` | `0.863` / `5.02 cm` |
 | | World CV-Kalman | `178.6 mm` | `8.4 / 24.7 cm/s` | `5.38 cm` | `8.32% / 0.94%` | `0.350` / `6.30 cm` |
-| | Gated+Damped World CV | `179.4 mm` | `8.4 / 15.6 cm/s` | `5.08 cm` | `12.58% / 0.94%` | `0.180` / `6.63 cm` |
-| | **Turn-IMM (Ours)** | **`115.4 mm`** | **`6.1 / 4.2 cm/s`** | **`1.59 cm`** | **`2.24% / 0.46%`** | **`0.966` / `0.73 cm`** |
+| | Maha-Gated World CV | `205.4 mm` | `9.4 / 4.5 cm/s` | `4.61 cm` | `8.90% / 10.65%` | `0.093` / `5.37 cm` |
+| | **Turn-IMM (Ours)** | **`115.3 mm`** | **`6.1 / 4.2 cm/s`** | **`1.59 cm`** | **`2.24% / 0.46%`** | **`0.966` / `0.73 cm`** |
 | **`KUL-DT-T` 33.3 Hz** *(593 turns, 27 subj)* | Offline Spline* | `180.3 mm` | `19.8 / 27.4 cm/s` | `4.53 cm` | `6.60% / 0.94%` | `0.767` / `4.54 cm` |
-| | World CV-Kalman | `172.1 mm` | `8.3 / 26.1 cm/s` | `5.07 cm` | `7.64% / 0.94%` | `0.456` / `5.84 cm` |
-| | Gated+Damped World CV | `173.6 mm` | `8.2 / 15.1 cm/s` | `4.68 cm` | `11.16% / 0.91%` | `0.273` / `5.96 cm` |
-| | **Turn-IMM (Ours)** | **`121.0 mm`** | **`5.8 / 3.7 cm/s`** | **`1.84 cm`** | **`3.03% / 0.46%`** | **`0.934` / `1.22 cm`** |
-| **`E-LC` 120 Hz** *(561 turns, 57 subj, Frozen)* | Offline Spline* | `173.8 mm` | `31.5 / 45.1 cm/s` | `5.41 cm` | `3.43% / 0.72%` | `0.849` / `5.22 cm` |
-| | World CV-Kalman | `164.6 mm` | `8.0 / 22.0 cm/s` | `7.77 cm` | `10.09% / 0.25%` | `0.250` / `9.83 cm` |
-| | Gated+Damped World CV | `168.5 mm` | `7.1 / 12.0 cm/s` | `7.40 cm` | `15.12% / 0.19%` | `0.194` / `10.43 cm` |
-| | **Turn-IMM (Ours, Frozen)** | **`87.8 mm`** | **`5.8 / 4.7 cm/s`** | **`2.67 cm`** | **`0.40% / 0.10%`** | **`0.963` / `0.71 cm`** |
-| **`E-LC` 30.0 Hz** *(561 turns, 57 subj, Frozen)* | Offline Spline* | `164.3 mm` | `16.5 / 22.5 cm/s` | `5.82 cm` | `3.74% / 0.18%` | `0.671` / `5.63 cm` |
-| | World CV-Kalman | `155.5 mm` | `7.7 / 23.5 cm/s` | `7.10 cm` | `8.47% / 0.18%` | `0.307` / `8.85 cm` |
-| | Gated+Damped World CV | `159.0 mm` | `6.8 / 11.6 cm/s` | `6.60 cm` | `13.56% / 0.12%` | `0.331` / `9.47 cm` |
-| | **Turn-IMM (Ours, Frozen)** | **`92.7 mm`** | **`5.5 / 4.1 cm/s`** | **`2.80 cm`** | **`0.90% / 0.06%`** | **`0.926` / `1.00 cm`** |
+| | World CV-Kalman | `172.1 mm` | `8.3 / 26.1 cm/s` | `5.07 cm` | `7.63% / 0.94%` | `0.456` / `5.84 cm` |
+| | Maha-Gated World CV | `196.3 mm` | `9.0 / 5.4 cm/s` | `5.93 cm` | `8.53% / 29.33%` | `0.038` / `8.44 cm` |
+| | **Turn-IMM (Ours)** | **`120.8 mm`** | **`5.8 / 3.7 cm/s`** | **`1.83 cm`** | **`3.00% / 0.48%`** | **`0.937` / `1.22 cm`** |
+| **`E-LC` 120 Hz** *(561 turns, 57 subj, External)* | Offline Spline* | `173.8 mm` | `31.5 / 45.1 cm/s` | `5.41 cm` | `3.43% / 0.72%` | `0.849` / `5.22 cm` |
+| | World CV-Kalman | `164.6 mm` | `8.0 / 22.0 cm/s` | `7.75 cm` | `10.14% / 0.25%` | `0.256` / `9.83 cm` |
+| | Maha-Gated World CV | `137.0 mm` | `7.0 / 4.7 cm/s` | `5.27 cm` | `6.98% / 7.39%` | `0.553` / `5.10 cm` |
+| | **Turn-IMM (External)** | **`87.8 mm`** | **`5.8 / 4.7 cm/s`** | **`2.66 cm`** | **`0.40% / 0.10%`** | **`0.963` / `0.69 cm`** |
+| **`E-LC` 30.0 Hz** *(561 turns, 57 subj, External)* | Offline Spline* | `164.3 mm` | `16.5 / 22.5 cm/s` | `5.82 cm` | `3.74% / 0.18%` | `0.671` / `5.63 cm` |
+| | World CV-Kalman | `155.5 mm` | `7.7 / 23.5 cm/s` | `7.11 cm` | `8.47% / 0.18%` | `0.302` / `8.89 cm` |
+| | Maha-Gated World CV | `130.5 mm` | `6.5 / 4.9 cm/s` | `5.98 cm` | `6.68% / 16.64%` | `0.463` / `7.78 cm` |
+| | **Turn-IMM (External)** | **`92.7 mm`** | **`5.5 / 4.1 cm/s`** | **`2.80 cm`** | **`0.90% / 0.06%`** | **`0.926` / `1.00 cm`** |
 
-*\*Offline Spline is non-causal (peeks at post-occlusion future frames).*
-
-</details>
-
-<details>
-<summary><strong>2. Probabilistic Calibration, Rare-Event AUPRC Lift (17–580×) &amp; Abstention</strong></summary>
-
-<br>
-
-| Cohort & Regime | PICP 90 / 95% | Per-Subj PICP90 | MPIW 90% | Brier *(CV → MC)* | ECE | Flip AUROC | Flip AUPRC *(Lift)* | Flip: Raw → Safe *(Flag%)* |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `KUL-DT-T` 100 Hz — LOSO Visible | `89.8 / 94.9%` | `88.8 ± 4.9%` | `3.3 cm` | `0.0033 → 0.0024` | `0.002` | `0.942` | `0.302` *(`101×`)* | `0.30% → 0.06%` (`1.4%`) |
-| `KUL-DT-T` 100 Hz — LOSO Occ+Reacq | `92.6 / 97.2%` | `92.8 ± 4.0%` | `7.6 cm` | `0.0621 → 0.0132` | `0.011` | **`0.974`** | **`0.366`** *(`21.6×`)* | **`1.70% → 0.03%`** (`11.4%`) |
-| `KUL-DT-T` 33.3 Hz — LOSO Occ+Reacq | `92.2 / 96.9%` | `92.4 ± 4.6%` | `8.6 cm` | `0.0577 → 0.0164` | `0.018` | **`0.967`** | **`0.376`** *(`17.2×`)* | **`2.19% → 0.07%`** (`14.0%`) |
-| `E-LC` 120 Hz — Zero-Shot KUL → E-LC (Occ+Re) | `82.0 / 90.0%` | `81.7 ± 10.7%` | `8.2 cm` | `0.0728 → 0.0024` | **`0.003`** | **`0.996`** | **`0.278`** *(`92.1×`)* | **`0.30% → 0.00%`** (`2.2%`) |
-| `E-LC` 120 Hz — In-Site 57-Subj LOSO (Occ+Re) | **`90.1 / 95.0%`** | `89.3 ± 8.6%` | `11.4 cm` | `0.0728 → 0.0028` | `0.006` | **`0.996`** | **`0.276`** *(`91.5×`)* | **`0.30% → 0.00%`** (`3.9%`) |
-| `E-LC` 30.0 Hz — Zero-Shot KUL → E-LC (Occ+Re) | `81.2 / 89.6%` | `81.3 ± 8.9%` | `9.6 cm` | `0.0621 → 0.0035` | `0.005` | **`0.994`** | **`0.431`** *(`87.1×`)* | **`0.49% → 0.02%`** (`3.5%`) |
-| `E-LC` 30.0 Hz — In-Site 57-Subj LOSO (Occ+Re) | **`90.0 / 95.1%`** | `90.0 ± 7.9%` | `13.5 cm` | `0.0621 → 0.0042` | `0.011` | **`0.994`** | **`0.426`** *(`86.1×`)* | **`0.49% → 0.01%`** (`6.4%`) |
-
-* **Rare-Event AUPRC Transparency:** Because Turn-IMM already keeps raw sign-flips ultra-rare (`0.30%–2.19%` occluded; `0.09%–0.32%` visible), a random baseline has AUPRC equal to that tiny prevalence (`0.003–0.022`). Exact tie-safe AUPRC confirms **`17–92×` lift** during occlusion and **`101–580×` lift** on visible frames (`E-LC 30 Hz` visible LOSO: `AUPRC = 0.525`, `580×` lift).
+*\*Offline Spline is non-causal (peeks at post-occlusion future frames) and retains `4.54–5.63 cm` subject-level MAE.*
 
 </details>
 
 <details>
-<summary><strong>3. Clinical Mixed-Effects LMM, Paired-17 Within-Subject, Mundlak Decomposition &amp; Biomechanical Mechanism</strong></summary>
+<summary><strong>2. Probabilistic Calibration, Base Rates, Brier Skill Score (BSS) &amp; Cluster-Weighted LOSO</strong></summary>
 
 <br>
 
-| Method | `KUL-DT-T` 100 Hz: Freezer vs. Non-Freezer LMM | `E-LC` 120 Hz: Full OFF vs. ON LMM *(N=561)* | `E-LC` 120 Hz: Paired-17 Within-Subj LMM *(N=273)* | `E-LC` Paired-17 Drug-Response `Δρ` / `ΔMAE` *(120 / 30 Hz)* | Clinical Audit |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Ground-Truth** | **`+3.29 ± 1.26 cm`** *(`p = 0.0107`, ICC `0.45`)* | **`+1.40 ± 0.41 cm`** *(`p = 6.65×10⁻⁴`)* | **`+1.14 ± 0.40 cm`** *(`p = 0.0043`)* | `1.000 / 0.00` \| `1.000 / 0.00 cm` | Reference |
-| Offline Spline* | `+2.85 ± 1.08 cm` *(`p = 0.0099`, `5.0 cm` bias)* | `+1.47 ± 0.45 cm` *(`p = 0.0011`)* | `+1.14 ± 0.48 cm` *(`p = 0.0165`)* | `0.441 / 1.34` \| `0.520 / 1.39 cm` | Non-Causal / Degraded |
-| World CV-Kalman | `+1.04 ± 0.66 cm` *(`p = 0.1117` — **erased**)* | `+0.91 ± 0.51 cm` *(`p = 0.0759` — **erased**)* | `+0.92 ± 0.56 cm` *(`p = 0.1034` — **erased**)* | **`−0.039` / `2.71`** \| **`−0.022` / `2.45 cm`** | **ALL LOST (Type II)** |
-| Gated+Damped World CV | `+1.01 ± 0.89 cm` *(`p = 0.2443` — **erased**)* | `+1.92 ± 0.70 cm` *(`p = 0.0064`, SE `+71%`)* | `+1.99 ± 0.82 cm` *(`p = 0.0165`, SE `+107%`)* | **`−0.252` / `4.12`** \| **`+0.054` / `3.44 cm`** | **Type II + 30 Hz Type I** |
-| **Turn-IMM (Ours)** | **`+3.52 ± 1.32 cm`** *(`p = 0.0095`, ICC `0.48`)* | **`+1.70 ± 0.40 cm`** *(`p = 2.95×10⁻⁵`)* | **`+1.47 ± 0.40 cm`** *(`p = 2.37×10⁻⁴`)* | **`+0.907` / `0.47`** \| **`+0.870` / `0.65 cm`** | **ALL PRESERVED** |
+| Cohort & Regime | PICP 90 / 95% | Per-Subj PICP90 | MPIW90 | `P(MoS < 0)` | Brier *(CV → MC)* | BSS | ECE | Flip AUROC / AUPRC *(Lift)* | Flip: Raw → Safe *(Flag%)* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `KUL` 100 Hz — CW-LOSO Visible | `90.8 / 95.3%` | **`89.8 ± 4.6%`** | `3.4 cm` | `0.96%` | `0.0033 → 0.0024` | `+0.744` | `0.0019` | `0.942` / `0.298` *(`99.4×`)* | `0.30% → 0.07%` (`1.4%`) |
+| `KUL` 100 Hz — LOSO Occ+Reacq | `92.6 / 97.3%` | `92.9 ± 4.0%` | `7.6 cm` | `4.40%` | `0.0621 → 0.0132` | `+0.687` | `0.0105` | **`0.975` / `0.368`** *(`21.6×`)* | **`1.70% → 0.03%`** (`11.4%`) |
+| `KUL` 33.3 Hz — CW-LOSO Occ+Reacq | `91.7 / 96.7%` | `91.9 ± 4.9%` | `8.3 cm` | `4.31%` | `0.0576 → 0.0159` | `+0.615` | `0.0186` | `0.968` / `0.374` *(`17.6×`)* | **`2.12% → 0.06%`** (`13.4%`) |
+| `E-LC` 120 Hz — Zero-Shot Visible | `71.5 / 83.2%` | `69.8 ± 12.6%` | `2.8 cm` | `0.14%` | `0.0005 → 0.0007` | `+0.491` | `0.0009` | `0.992` / `0.396` *(`402.7×`)* | `0.10% → 0.01%` (`0.3%`) |
+| `E-LC` 120 Hz — Zero-Shot Occ+Reacq | `82.2 / 90.1%` | `81.9 ± 10.7%` | `8.2 cm` | `0.84%` | `0.0731 → 0.0024` | `+0.715` | `0.0026` | **`0.996` / `0.283`** *(`95.8×`)* | **`0.29% → 0.00%`** (`2.2%`) |
+| `E-LC` 120 Hz — CW-LOSO Visible | `90.6 / 95.2%` | **`89.9 ± 6.7%`** | `4.2 cm` | `0.14%` | `0.0005 → 0.0007` | `+0.508` | `0.0011` | `0.996` / `0.392` *(`398.8×`)* | `0.10% → 0.00%` (`0.5%`) |
+| `E-LC` 120 Hz — CW-LOSO Occ+Reacq | **`90.8 / 95.4%`** | **`90.0 ± 8.4%`** | `11.8 cm` | `0.84%` | `0.0731 → 0.0028` | `+0.665` | `0.0064` | `0.996` / `0.279` *(`94.5×`)* | **`0.29% → 0.00%`** (`4.2%`) |
+| `E-LC` 30.0 Hz — Zero-Shot Visible / Occ | `83.5 / 81.2%` | `82.9 / 81.4%` | `3.4 / 9.6` | `0.14 / 0.80%` | `0.0621 → 0.0035`† | `+0.560`† | `0.0053`† | `0.995` / `0.447` *(`89.0×`)*† | `0.50% → 0.02%` (`3.5%`)† |
+| `E-LC` 30.0 Hz — CW-LOSO Visible / Occ | **`90.3 / 89.9%`** | **`89.9 / 89.9%`** | `4.1 / 13.4` | `0.14 / 0.80%` | `0.0621 → 0.0042`† | `+0.473`† | `0.0105`† | `0.995` / `0.445` *(`88.5×`)*† | **`0.50% → 0.01%`** (`6.3%`)† |
 
-* **Mundlak Within–Between `E-LC` Decomposition (`18` OFF / `56` ON subjects; `17` paired subjects = `273` bouts):** Ground-truth `E-LC` exhibits both a genuine within-subject Levodopa effect (`β_within = +1.12 ± 0.43 cm, p = 0.0088` at `120 Hz`; `+1.13 cm, p = 0.0080` at `30 Hz`) and a between-subject severity gap (`β_between = +4.24 ± 1.32 cm, p = 0.0018`). World CV-Kalman erases both (`β_w p = 0.082`, `β_b p = 0.670`), and Gated-CV collapses individual drug responses (`Δρ = −0.252 / +0.054`) while fabricating a `30 Hz` paired Wilcoxon false positive (`p = 0.023` vs. GT `p = 0.548`). Frozen **Turn-IMM preserves both Mundlak components** (`β_w = +1.45, p = 6.17×10⁻⁴`; `β_b = +4.49, p = 0.0013`) and individual drug-response fidelity (`Δρ = +0.907 / +0.870`).
-* **Biomechanical Interpretation (Cautious *En-Bloc* Turning):** Consistent with Parkinsonian turning biomechanics (Crenna et al., 2007; Spildooren et al., 2013, 2019; Curtze et al., 2015; Mellone et al., 2016; Watson et al., 2021), larger positive outer-lateral MoS<sub>ML</sub> reflects a **cautious, compensatory *en-bloc* safety buffer** rather than superior agility. Directly across our `1,154` ground-truth turns, Freezers (`KUL-DT-T`) and OFF-Levodopa turns (`E-LC`) both slash peak pelvis yaw rate (`−32.7°/s`, `p = 8.9×10⁻⁴`; `−35.1°/s`, `p = 1.6×10⁻²⁴`), slow horizontal CoM speed (`−6.1 cm/s`, `p = 0.041`; `−9.8 cm/s`, `p = 2.6×10⁻⁷`), prolong double-limb support (`+7.3%`, `p = 0.033`; `+9.8%`, `p = 9.1×10⁻⁸`), and on `E-LC` tighten axial shoulder–pelvis twist (`−1.19°`, `p = 3.7×10⁻⁵`) while reducing lateral velocity sway (`−1.52 cm`, `p = 1.7×10⁻¹²`).
+*†Occ+Reacq metrics shown on combined Vis / Occ 30 Hz rows. Boundary-exceedance AUPRC on `KUL-DT-T` reaches `0.859–0.897`.*
 
 </details>
 
 <details>
-<summary><strong>4. 8-Scenario Realism &amp; Adversarial Stress Tests (All 593 <code>KUL-DT-T</code> Turns)</strong></summary>
+<summary><strong>3. Multi-Window Clinical LMMs (<code>eval_0.7s</code>, <code>turn_3s</code>, <code>whole_turn</code>), Mundlak &amp; Biomechanical Mechanism</strong></summary>
 
 <br>
 
-| Stress-Test Scenario | Turn-IMM (Ours) | Gated World CV | World CV-Kalman | Offline Spline* |
+**Bout-level clinical outcome:** 5th percentile of outer-lateral Hof MoS<sub>ML</sub> over each evaluation window.
+
+| Window | Method | `KUL` 100 Hz FoG LMM | `E-LC` 120 Hz Full *(N=561)* | `E-LC` Paired-17 *(N=273)* | Mundlak `β_w / β_b` *(p_w / p_b)* | Drug `Δρ` / `ΔMAE` *(120 \| 30 Hz)* |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`eval_0.7s`** *(0.5 s occ + 0.2 s reacq)* | **Ground-Truth** | `+3.29 ± 1.26` (`p=.0107`) | `+1.40 ± 0.41` (`6.7e-4`) | `+1.14 ± 0.40` (`p=.0043`) | `+1.12 / +4.24` (`.0088/.0018`) | `1.000/0.00` \| `1.000/0.00 cm` |
+| | Offline Spline* | `+2.85 ± 1.08` (`p=.0099`) | `+1.47 ± 0.45` (`p=.0011`) | `+1.14 ± 0.48` (`p=.0165`) | `+1.10 / +3.29` (`.0245/.0026`) | `0.441/1.34` \| `0.520/1.39 cm` |
+| | World CV-Kalman | `+1.04 ± 0.66` (**`p=.112`**) | `+0.94 ± 0.51` (**`p=.068`**) | `+0.95 ± 0.56` (**`p=.092`**) | `+0.99 / +0.61` (**`.072/.670`**) | **`−0.002`/2.67** \| **`−0.020`/2.44 cm** |
+| | Maha-Gated CV | `+1.28 ± 1.02` (**`p=.199`**) | `+4.30 ± 0.94` (`3.1×` infl.) | `+4.72 ± 1.15` (`4.1×` infl.) | `+4.83 / +0.75` (`2e-6/`**`.771`**) | `+0.127/4.58` \| `+0.064/6.56 cm` |
+| | **Turn-IMM (Ours)** | **`+3.51 ± 1.32` (`p=.0095`)** | **`+1.71 ± 0.40` (`2.5e-5`)** | **`+1.48 ± 0.40` (`2.2e-4`)** | **`+1.46 / +4.49` (`5.5e-4/.0013`)** | **`+0.907`/0.47** \| **`+0.870`/0.66 cm** |
+| **`turn_3s`** *(±1.5 s peak turn)* | **Ground-Truth** | `+3.17 ± 1.17` (`p=.0085`) | `+1.97 ± 0.35` (`3.7e-8`) | `+1.85 ± 0.36` (`4.2e-7`) | `+1.85 / +3.57` (`6e-7/.0079`) | `1.000/0.00` \| `1.000/0.00 cm` |
+| | World CV-Kalman | `+1.85 ± 0.75` (`p=.0155`) | `+1.32 ± 0.34` (`1.2e-4`) | `+1.22 ± 0.38` (`p=.0014`) | `+1.24 / +1.94` (`8e-4/.0488`) | `0.390/2.05` \| `0.515/1.73 cm` |
+| | Maha-Gated CV | `+2.29 ± 0.85` (`p=.0082`) | `+3.45 ± 0.62` (`1.8×` infl.) | `+3.60 ± 0.74` (`1.9×` infl.) | `+3.66 / +1.83` (`4e-8/`**`.310`**) | `0.409/2.78` \| `0.441/3.52 cm` |
+| | **Turn-IMM (Ours)** | **`+3.24 ± 1.23` (`p=.0101`)** | **`+2.29 ± 0.33` (`1.4e-11`)** | **`+2.18 ± 0.34` (`7.1e-10`)** | **`+2.18 / +3.84` (`5e-10/.0034`)** | **`+0.963`/0.38** \| **`+0.875`/0.48 cm** |
+| **`whole_turn`** *(full ~5.5 s clip)* | **Ground-Truth** | `+3.02 ± 1.13` (`p=.0089`) | `+1.95 ± 0.30` (`1.5e-10`) | `+1.90 ± 0.30` (`1.2e-9`) | `+1.90 / +2.74` (`1e-9/.0288`) | `1.000/0.00` \| `1.000/0.00 cm` |
+| | World CV-Kalman | `+2.40 ± 0.90` (`p=.0096`) | `+1.89 ± 0.24` (`6.3e-15`) | `+1.86 ± 0.26` (`3.4e-12`) | `+1.87 / +2.21` (`7e-14/.0270`) | `0.801/0.62` \| `0.890/0.58 cm` |
+| | Maha-Gated CV | `+2.50 ± 0.81` (`p=.0029`) | `+2.97 ± 0.41` (`1.5×` infl.) | `+3.06 ± 0.50` (`1.6×` infl.) | `+3.09 / +1.67` (`3e-12/`**`.241`**) | `0.792/1.72` \| `0.711/2.20 cm` |
+| | **Turn-IMM (Ours)** | **`+3.18 ± 1.18` (`p=.0086`)** | **`+2.27 ± 0.27` (`5.8e-16`)** | **`+2.23 ± 0.28` (`1.1e-13`)** | **`+2.23 / +3.09` (`1e-14/.0110`)** | **`+0.892`/0.36** \| **`+0.919`/0.43 cm** |
+
+* **Biomechanical Mechanism (`run_biomechanical_mechanism_audit.py` across all `1,154` Ground-Truth turns):** Larger positive outer-lateral MoS<sub>ML</sub> in Freezers and observational OFF-Levodopa turns reflects cautious *en-bloc* compensation, not superior agility. Separating raw bout means from subject-clustered REML LMM `β`: KUL Freezers reduce peak yaw rate (`97.6 vs. 129.0°/s`, raw diff `−31.4°/s`, LMM `β = −32.6°/s`, `p = 8.9×10⁻⁴`), slow CoM speed (LMM `−6.1 cm/s`, `p = 0.041`), and prolong double support (LMM `+7.3%`, `p = 0.033`). E-LC OFF turns slash peak yaw rate (`79.3 vs. 110.0°/s`, raw diff `−30.7°/s`, LMM `β = −35.1°/s`, `p = 1.6×10⁻²⁴`), slow CoM speed (LMM `−9.8 cm/s`, `p = 2.6×10⁻⁷`), prolong double support (LMM `+9.8%`, `p = 9.1×10⁻⁸`), stiffen shoulder–pelvis twist (`3.66° vs. 4.75°`, raw diff `−1.09°`, LMM `β = −1.19°`, `p = 3.7×10⁻⁵`), and shrink lateral velocity excursion `|v_ML|/ω_0` (LMM `−1.52 cm`, `p = 1.7×10⁻¹²`).
+
+</details>
+
+<details>
+<summary><strong>4. Adversarial Stress Suite (KUL 593 + Reproducible E-LC 223), <code>±20%</code> Sensitivity &amp; Clean-Turn FP Audit</strong></summary>
+
+<br>
+
+| Stress-Test Scenario | Turn-IMM (Ours) | Maha-Gated CV | World CV-Kalman | Offline Spline* |
 | :--- | :---: | :---: | :---: | :---: |
-| **Occlusion Duration Sweep (`0.25 → 0.50 → 0.75 s`)** | **`0.90 → 1.59 → 2.90 cm`** | `2.83 → 5.08 → 6.63 cm` | `4.39 → 5.38 → 6.28 cm` | `4.55 → 4.41 → 4.72 cm` |
-| **Inner-Pivot Leg Occlusion (`0.50 s`)** | **`1.76 cm`** (`3.34%` Flip) | `3.32 cm` | `4.46 cm` | `4.99 cm` |
-| **15 mm AR(1) 22-Joint Pose Noise + Swap** | **`3.99 cm`** (`6.10%` Flip) | `6.60 cm` | `6.74 cm` | `6.43 cm` |
-| **Virtual Fixed-Camera Ray-Cast (`591/593` turns) + 10 mm Noise** | **`3.52 cm`** (`3.73%` Flip) | `4.56 cm` | `5.08 cm` | `5.56 cm` |
-| **Overconfident Smooth Swap (`conf = 0.95` flat)** | **`1.78 cm`** (`2.11%` Flip) | `5.57 cm` | `5.58 cm` | `4.46 cm` |
-| **Overconfident Hard Instant Swap (`conf = 0.95` flat)** | **`1.37 cm`** (`1.20%` Flip) | `7.27 cm` | `7.31 cm` | `5.37 cm` |
-| **Noisy Pelvis-Yaw (`10°` AR(1), `φ = 0.92`) + Swap** | **`2.20 cm`** *(yaw `7.97° → 5.15°`)* | `5.56 cm` | `5.80 cm` | `5.08 cm` |
-| **Combined Overconfident (`conf = 0.95`) + `10°` Pelvis-Yaw** | **`2.34 cm`** (`3.76%` Flip) | `5.94 cm` | `5.95 cm` | `5.14 cm` |
+| **Occlusion Duration Sweep (`0.25 → 0.50 → 0.75 s`, KUL)** | **`0.90 → 1.59 → 2.87 cm`** | `2.05 → 4.61 → 8.17 cm` | `4.39 → 5.38 → 6.28 cm` | `4.55 → 4.41 → 4.72 cm` |
+| **Inner-Pivot Leg Occlusion (`0.50 s`, KUL)** | **`1.76 cm`** (`3.30%` Flip) | `2.06 cm` | `4.46 cm` | `4.99 cm` |
+| **15 mm AR(1) 22-Joint Pose Noise + Swap (KUL)** | **`3.96 cm`** (`5.82%` Flip) | `7.71 cm` | `6.74 cm` | `6.43 cm` |
+| **Virtual Fixed-Camera Ray-Cast (`591/593`) + 10 mm Noise** | **`3.50 cm`** (`3.65%` Flip) | `5.32 cm` | `5.08 cm` | `5.56 cm` |
+| **Overconfident Smooth / Hard Swap (`conf = 0.95`, KUL)** | **`1.85 / 1.37 cm`** | `6.72 / 4.61 cm` | `5.58 / 7.31 cm` | `4.46 / 5.37 cm` |
+| **Noisy Pelvis / Whole-Body Yaw (`10°` AR(1), KUL)** | **`2.21 / 3.26 cm`** | `5.22 / 5.43 cm` | `5.80 / 5.39 cm` | `5.08 / 5.63 cm` |
+| **Combined `conf = 0.95` + `10°` Pelvis-Yaw (KUL)** | **`2.39 cm`** (`3.78%` Flip) | `6.98 cm` | `5.95 cm` | `5.14 cm` |
+| **E-LC 120 Hz (`223` bouts, `55` subj): Smooth / Hard `0.95`** | **`3.09 / 2.48 cm`** | `8.96 / 4.94 cm` | `8.09 / 11.31 cm` | `5.44 / 6.80 cm` |
+| **E-LC 120 Hz (`223` bouts, `55` subj): `10°` Yaw / Combined** | **`2.89 / 3.26 cm`** | `5.16 / 9.11 cm` | `7.90 / 8.19 cm` | `5.59 / 5.69 cm` |
+| **Gate Threshold `±20%` Sensitivity (`−20%` / Nom / `+20%`)** | **`1.52 / 1.59 / 1.69 cm`** | — | — | — |
 
-*Under **Whole-Body `10°` AR(1) Yaw Jitter + Swap**, Turn-IMM remains **`3.27 cm`** vs. `5.39–5.63 cm` across all baselines.*
+* **Clean-Turn Zero-Corruption False-Positive Audit:** `0.00%` gated on narrow-stance frames across both cohorts (`3,998` glitch-free KUL frames, `7,135` E-LC frames), `0.00%` on E-LC crossovers (`295` frames), and `0.59%` on glitch-free KUL crossovers (`4,082` frames; `0.15%` KUL / `0.005%` E-LC overall).
 
 </details>
 
 <details>
-<summary><strong>5. Two-Continent <code>2×2</code> Turn-IMM vs. 1-Mode Pelvis-Local KF Audit &amp; Single-Core Latency</strong></summary>
+<summary><strong>5. Two-Continent <code>2×2</code> Turn-IMM vs. 1-Mode KF Audit &amp; Single-Core Streaming Speed</strong></summary>
 
 <br>
 
-| Cohort & Rate | Variant | MoS<sub>ML</sub> MAE | Q4 Fast Turns MAE | Yaw-Rate RMSE | Subj `ρ` | LOSO `MPIW 90 / 95` | 1-Core CPU |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`KUL-DT-T` 100 Hz** | `full_2x2` (`2P+2L`) | `1.59 cm` | `1.54 cm` | **`20.64°/s`** | `0.966` | `7.58` / **`10.45 cm`** | `1.15 ms/fr` |
-| | `pelvis_imm_1limb` (`2P+1L`) | **`1.56 cm`** | **`1.34 cm`** | **`20.64°/s`** | `0.968` | **`7.41`** / `10.99 cm` | `1.10 ms/fr` |
-| | `pure_1x1` (`1P+1L`) | `1.60 cm` | `1.47 cm` | `26.14°/s` | **`0.969`** | `7.60 / 12.02 cm` | `1.06 ms/fr` |
-| **`E-LC` 120 Hz** *(Zero-Shot USA)* | **`full_2x2` (`2P+2L`)** | **`2.67 cm`** | **`3.28 cm`** | **`16.84°/s`** | **`0.963`** | **`11.43 / 16.02 cm`** | `1.09 ms/fr` |
-| | `pelvis_imm_1limb` (`2P+1L`) | `2.84 cm` | `3.46 cm` | **`16.84°/s`** | `0.926` | `12.57 / 18.94 cm` | `1.08 ms/fr` |
-| | `pure_1x1` (`1P+1L`) | `2.80 cm` | `3.34 cm` | `24.53°/s` | `0.917` | `12.62 / 19.36 cm` | `1.05 ms/fr` |
-| **`E-LC` 30.0 Hz** *(Zero-Shot Video)* | **`full_2x2` (`2P+2L`)** | **`2.80 cm`** | **`3.32 cm`** | **`15.77°/s`** | **`0.926`** | **`13.51 / 18.11 cm`** | `1.12 ms/fr` |
-| | `pure_1x1` (`1P+1L`) | `2.95 cm` | `3.38 cm` | `23.36°/s` | `0.874` | `14.09 / 18.77 cm` | `1.04 ms/fr` |
+| Cohort & Rate | Variant | MoS<sub>ML</sub> MAE | Q4 Fast Turns MAE | Yaw-Rate RMSE | Subj `ρ` | LOSO `MPIW 90 / 95` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`KUL-DT-T` 100 Hz** | `full_2x2` (`2P+2L`) | `1.59 cm` | `1.54 cm` | **`20.64°/s`** | `0.966` | `7.60` / **`10.53 cm`** |
+| | `pelvis_imm_1limb` (`2P+1L`) | **`1.56 cm`** | **`1.33 cm`** | **`20.64°/s`** | `0.968` | **`7.42`** / `11.05 cm` |
+| | `pure_1x1` (`1P+1L`) | `1.60 cm` | `1.47 cm` | `26.14°/s` | **`0.969`** | `7.60 / 12.02 cm` |
+| **`E-LC` 120 Hz** *(External)* | **`full_2x2` (`2P+2L`)** | **`2.66 cm`** | `3.28 cm` | **`16.84°/s`** | **`0.963`** | **`11.35 / 15.90 cm`** |
+| | `pelvis_imm_1limb` (`2P+1L`) | `2.80 cm` | `3.39 cm` | **`16.84°/s`** | `0.949` | `11.86 / 17.41 cm` |
+| | `pure_1x1` (`1P+1L`) | `2.76 cm` | **`3.25 cm`** | `24.53°/s` | `0.941` | `11.94 / 17.83 cm` |
+| **`E-LC` 30.0 Hz** *(External)* | **`full_2x2` (`2P+2L`)** | **`2.80 cm`** | **`3.32 cm`** | **`15.77°/s`** | **`0.926`** | **`13.51 / 18.12 cm`** |
+| | `pure_1x1` (`1P+1L`) | `2.95 cm` | `3.34 cm` | `23.36°/s` | `0.874` | `14.03 / 18.60 cm` |
 
-* **Transparent Finding:** On the home cohort (`KUL-DT-T`), the Pelvis-Local rotating frame + Tier-2 Gate drives most point-MAE gain (`1.56–1.60 cm`), whereas full `2×2` IMM is indispensable for **turn yaw-rate dynamics** (`−21% to −32%` RMSE across both continents), **95% conformal tail sharpness** (`10.45 vs. 12.02 cm` on KUL; `16.02 vs. 19.36 cm` on E-LC), and **unseen cross-site generalization** (`E-LC` Subject `ρ`: `0.963/0.926` vs. `0.917/0.874`) for just **`+0.05 ms/frame`**.
-* **Single-Core Streaming Latency (`OMP/BLAS threads = 1`, Apple ARM64, 20 real `E-LC` turns):**
-  * **Bit-Exact Causality:** `+99 m` future perturbation yields **`0.0` max diff** across `rec_pos`, `rec_vel`, `local_covs`, `floor_y_causal`, `l_pend_causal`, and `MC-MoS`.
-  * **120 Hz MoCap:** `1.114 ms/frame` (**`897.4 Hz`**, `7.5×` real-time) end-to-end (`Turn-IMM + M=500 MC + Conformal Gate`).
-  * **30.0 Hz Clinical Video:** **`1.103 ms/frame`** (**`906.5 Hz`**, **`30.2×` real-time headroom**, `< 3.4%` of the 33.33 ms budget).
+* **Single-Core Streaming Latency (`OMP/BLAS threads = 1`, Apple ARM64, 20 `E-LC` clips):**
+  * **Bit-Exact Causality:** `+99 m` future perturbation yields **`0.0` max diff** across `Turn-IMM`, `MC-500`, and `Maha-Gated-CV`.
+  * **30.0 Hz Clinical Video:** **`1.121 ms/frame`** (**`891.7 Hz`**, **`29.7×` real-time headroom**, `< 3.4%` of the 33.33 ms budget).
+  * **120 Hz MoCap:** `1.136 ms/frame` (**`880.7 Hz`**, `7.3×` real-time).
+
+</details>
+
+<details>
+<summary><strong>6. Post-Freeze Blind Rendered-Video + MediaPipe Heavy Benchmark (<code>N = 40</code> Untouched Subjects, <code>5,290</code> Frames)</strong></summary>
+
+<br>
+
+| Camera Modality | Method | Feet MPJPE | Vel RMSE | All MoS<sub>ML</sub> MAE | Natural-Fail MAE | Subj `ρ` | Catastrophic `>15 cm` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **2-Cam Triangulated** *(OpenCap-style, `0.00%` swaps, `4.48%` low-vis)* | Raw-Causal | `28.8 mm` | `10.8 cm/s` | **`2.82 cm`** | **`3.19 cm`** | `0.815` | `0/40` |
+| | Raw-Offline *(6 Hz `filtfilt`)* | `28.8 mm` | `6.2 cm/s` | `2.61 cm` | `3.08 cm` | `0.800` | `0/40` |
+| | World CV-Kalman | `32.9 mm` | `13.7 cm/s` | `3.72 cm` | `3.72 cm` | `0.811` | `0/40` |
+| | Maha-Gated World CV | `61.3 mm` | `13.8 cm/s` | `4.30 cm` | `5.33 cm` | `0.817` | `0/40` |
+| | **Turn-IMM (Frozen)** | `32.6 mm` | `13.1 cm/s` | `3.72 cm` | `3.36 cm` | `0.786` | `0/40` |
+| **1-Cam Monocular PnP** *(`5.22%` natural swaps, `3.02%` low-vis)* | Raw-Causal | `121.5 mm` | `45.8 cm/s` | **`7.52 cm`** | **`7.91 cm`** | `0.386` | `0/40` |
+| | Raw-Offline *(6 Hz `filtfilt`)* | `121.5 mm` | `35.0 cm/s` | `7.27 cm` | `7.93 cm` | `0.295` | `0/40` |
+| | World CV-Kalman | `124.7 mm` | `30.0 cm/s` | `7.66 cm` | `8.49 cm` | `0.205` | `0/40` |
+| | Maha-Gated World CV | `204.8 mm` | `29.5 cm/s` | `12.85 cm` | `24.29 cm` | `0.240` | **`7/40`** |
+| | **Turn-IMM (Frozen)** | `131.1 mm` | **`29.4 cm/s`** | `7.57 cm` | `8.84 cm` | **`0.456`** | **`0/40`** |
+
+* **Honest Boundary Conditions:** (1) On **1-Cam Monocular MediaPipe Heavy**, continuous `121.5 mm` depth drift bounds all stable trackers near `7.5–7.7 cm` while triggering `7/40` catastrophic lockouts in `Maha-Gated CV`; Turn-IMM's 40-subject LOSO conformal layer (`90.0%` coverage, `MPIW90 = 36.0 cm`, `BSS = −0.124`, `35.0%` flagged) automatically exposes unassisted monocular PnP as clinically under-constrained. (2) On unobstructed **2-Cam Triangulated MediaPipe** (`0%` swaps), frozen Turn-IMM exhibits a transparent `0.90 cm` high-`R` phase-lag trade-off vs. `Raw-Causal` (`3.72 vs. 2.82 cm`) while achieving exact `89.6%` subject coverage (`MPIW90 = 13.6 cm`, `BSS = +0.103`, `AUROC = 0.940`) and cutting silent sign-flips **`3.1×` (`0.68% → 0.22%` at `8.1%` flag rate)**.
 
 </details>
 
@@ -222,9 +263,9 @@ All causal estimators use bit-exact zero future leakage (`0.0` max diff under `+
 
 ## Quickstart
 
-### 1. Instant Offline Verification (No Private Datasets Required, `~0.5 s`)
+### 1. Instant Offline Verification (No Private Datasets Required, `~1.5 s`)
 
-Verify bit-exact `0.0` causality, frame-by-frame streaming equivalence, overconfident `conf = 0.95` swap + `10°` pelvis-yaw recovery, tie-safe `AUPRC`, REML/Mundlak LMM recovery, and strict RFC-8259 JSON compliance out of the box:
+Verify bit-exact `0.0` causality, frame-by-frame streaming equivalence, clean narrow-stance/crossover zero-false-gating, exact 12-segment de Leva → 22-joint equivalence, overconfident `conf = 0.95` swap + `10°` pelvis-yaw recovery, tie-safe `AUPRC`, REML/Mundlak LMM recovery, and strict RFC-8259 JSON compliance out of the box:
 
 ```bash
 git clone https://github.com/kusalxn0506/turn-mos-probabilistic-pd.git
@@ -237,25 +278,29 @@ pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-### 2. Full Two-Continent Benchmark Reproduction (Optional)
+### 2. Full Two-Continent & Rendered-Video Reproduction (Optional)
 
 The benchmark scripts require two externally licensed datasets (gitignored under `data/` and `models/`):
 1. **CARE-PD Dataset** — request access at [vida-adl/CARE-PD (HuggingFace)](https://huggingface.co/datasets/vida-adl/CARE-PD) and place `KUL-DT-T_canonical.pkl` and `E-LC.pkl` inside `data/`.
 2. **SMPL Neutral Model** — register at [smpl.is.tue.mpg.de](https://smpl.is.tue.mpg.de/) and place `SMPL_NEUTRAL.pkl` inside `models/smpl/`.
 
 ```bash
-# Verify bit-exact causality (0.0 leak) & single-core streaming latency (~1.10 ms/frame)
+# Verify bit-exact causality (0.0 leak) & single-core streaming latency (~1.12 ms/frame)
 python run_latency_benchmark.py
 
 # Generate hero Figure 1 (24-subject strictly causal conformal Hof MoS_ML)
 python run_probabilistic_eval.py
 
-# Run full two-continent benchmarks, ablations, stress tests & mixed-effects LMMs
+# Run full two-continent benchmarks, ablations, stress tests, multi-window LMMs & mechanism audit
 python run_full_study.py
 python run_ablation_study.py
-python run_imm_vs_1mode_audit.py
+python run_imm_vs_1mode_audit.py --fresh
 python run_cross_site_elc.py
 python run_clinical_stats_audit.py
+python run_biomechanical_mechanism_audit.py
+
+# Optional: Post-freeze blind rendered-video + MediaPipe Heavy benchmark (requires mediapipe & opencv-python-headless)
+python run_rendered_pose_benchmark.py
 ```
 
 ---
@@ -265,31 +310,33 @@ python run_clinical_stats_audit.py
 ```text
 turn_mos_gate/
 ├── src/
-│   ├── kinematics.py               # Pure-NumPy SMPL FK, de Leva CoM, Soft-BoS & Classical Hof Outer-Lateral MoS_ML
-│   ├── imm_filter.py               # Strictly causal TurnIMMOnlineTracker.step(), 3-Tier Anti-Swap Gate & CV baselines
-│   ├── mc_mos.py                   # Vectorized M=500 Monte Carlo Soft-BoS propagation & tie-safe AUROC/AUPRC
-│   └── corruption.py               # AR(1) / overconfident swaps, 10° yaw jitter, 22-joint noise, ray-cast occlusion
-├── run_full_study.py               # 593-turn KUL-DT-T study (100 & 33.3 Hz), 27-subject LOSO conformal & clinical retention
-├── run_ablation_study.py           # 593-turn ablation, duration sweep, overconfident conf=0.95 swap, 10° yaw & ray-cast audits
-├── run_imm_vs_1mode_audit.py       # Two-continent 2×2 Turn-IMM vs. 1-mode Pelvis-Local KF probabilistic & fast-turn audit
-├── run_cross_site_elc.py           # 561-bout deduplicated Emory E-LC validation (120 & 30.0 Hz), zero-shot vs. in-site LOSO
-├── run_clinical_stats_audit.py     # Two-continent MWU, Paired-17 Wilcoxon, REML LMM, Mundlak W/B & kinematic mechanism audit
-├── run_latency_benchmark.py        # Bit-exact causality assertion + single-core true frame-by-frame streaming latency
-├── run_probabilistic_eval.py       # 24-subject probabilistic verification & hero Figure 1 generator
+│   ├── kinematics.py                        # Pure-NumPy SMPL FK, de Leva CoM, Soft-BoS & Classical Hof Outer-Lateral MoS_ML
+│   ├── imm_filter.py                        # Strictly causal TurnIMMOnlineTracker.step(), Innovation-Coupled 3-Tier Gate & Maha-Gated CV
+│   ├── mc_mos.py                            # Vectorized M=500 Monte Carlo Soft-BoS propagation & tie-safe AUROC/AUPRC
+│   └── corruption.py                        # AR(1) / overconfident swaps, 10° yaw jitter, 22-joint noise, ray-cast occlusion
+├── run_full_study.py                        # 593-turn KUL-DT-T study (100 & 33.3 Hz), LOSO & Cluster-Weighted LOSO conformal
+├── run_cross_site_elc.py                    # 561-bout deduplicated external Emory E-LC study (120 & 30.0 Hz)
+├── run_clinical_stats_audit.py              # Multi-window (0.7s / 3s / whole-turn) REML LMM, Paired-17 & Mundlak audit
+├── run_biomechanical_mechanism_audit.py     # Reproducible 1,154-turn kinematic decomposition (raw means vs. REML LMM β)
+├── run_ablation_study.py                    # Ablation, duration sweep, +/-20% sensitivity, clean-turn FP, KUL & E-LC adversarial suites
+├── run_imm_vs_1mode_audit.py                # Two-continent 2×2 Turn-IMM vs. 1-mode Pelvis-Local KF probabilistic audit
+├── run_rendered_pose_benchmark.py           # Post-freeze blind SMPL rendered-video + MediaPipe Heavy 1-Cam & 2-Cam benchmark (N=40)
+├── run_latency_benchmark.py                 # Bit-exact causality assertion + single-core true frame-by-frame streaming latency
+├── run_probabilistic_eval.py                # 24-subject probabilistic verification & hero Figure 1 generator
 ├── tests/
-│   └── test_core_pipeline.py       # Self-contained offline verification suite (6/6 tests, ~0.5 s, zero dataset files)
-├── outputs/                        # All 5 300 DPI publication figures and 6 strict RFC-8259 JSON summaries
-├── requirements.txt                # Minimal dependencies (numpy, scipy, matplotlib)
-├── LICENSE                         # MIT License
-├── data/                           # [Gitignored] CARE-PD pickles (KUL-DT-T_canonical.pkl, E-LC.pkl)
-└── models/                         # [Gitignored] SMPL_NEUTRAL.pkl under models/smpl/
+│   └── test_core_pipeline.py                # Self-contained offline verification suite (8/8 tests, ~1.5 s, zero dataset files)
+├── outputs/                                 # All 6 300-DPI publication figures and 8 strict RFC-8259 JSON summaries
+├── requirements.txt                         # Minimal core dependencies (numpy, scipy, matplotlib)
+├── LICENSE                                  # MIT License
+├── data/                                    # [Gitignored] CARE-PD pickles (KUL-DT-T_canonical.pkl, E-LC.pkl)
+└── models/                                  # [Gitignored] SMPL_NEUTRAL.pkl & optional pose_landmarker_heavy.task
 ```
 
 ---
 
 ## Citation & Disclaimer
 
-If you build on this code or benchmark findings, please cite:
+If you build on this code or benchmark findings, please cite this repository alongside the **CARE-PD** benchmark (Adeli et al., NeurIPS 2025) and its required source cohort studies (**KUL-DT-T**: Spildooren et al., *Movement Disorders* 2010; Filtjens et al., *J. NeuroEng. Rehabil.* 2022; **E-LC**: McKay et al., *npj Parkinson's Disease* 2019; Kwon et al., *Sensors* 2023):
 
 ```bibtex
 @misc{nirmala2026turnmos,
@@ -303,4 +350,4 @@ If you build on this code or benchmark findings, please cite:
 
 **Acknowledgments:** Benchmarks are evaluated on the `KUL-DT-T` and `E-LC` cohorts provided via the **CARE-PD** repository ([vida-adl/CARE-PD](https://huggingface.co/datasets/vida-adl/CARE-PD)) using the **SMPL** body model.
 
-> **Clinical Disclaimer:** This codebase is developed strictly for academic computational biomechanics research. Model-derived Margin of Stability distributions and boundary-crossing probabilities $`\hat{P}(\text{MoS}_{ML} < 0 \mid \mathbf{z}_{1:t})`$ reflect kinematic uncertainty and are **not** clinical fall-risk diagnoses or medical advice.
+> **Clinical Disclaimer:** This codebase is developed strictly for academic computational biomechanics research. Model-derived Margin of Stability distributions and boundary-crossing probabilities P̂(MoS<sub>ML</sub> < 0 | z<sub>1:t</sub>) reflect kinematic uncertainty and are **not** clinical fall-risk diagnoses or medical advice.
