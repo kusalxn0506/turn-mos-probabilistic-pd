@@ -789,7 +789,7 @@ def main():
     w = 0.20
     b1 = ax1.bar(x - 1.5 * w, sp_vals, w, color="#1f77b4", alpha=0.85, label="Offline Spline")
     b2 = ax1.bar(x - 0.5 * w, cv_vals, w, color="#ff7f0e", alpha=0.85, label="World CV-Kalman")
-    b3 = ax1.bar(x + 0.5 * w, gc_vals, w, color="#9467bd", alpha=0.85, label="Gated+Damped World CV")
+    b3 = ax1.bar(x + 0.5 * w, gc_vals, w, color="#9467bd", alpha=0.85, label="Maha-Gated World CV")
     b4 = ax1.bar(x + 1.5 * w, im_vals, w, color="#2ca02c", alpha=0.90, label="Proposed Turn-IMM (External)")
     for bars in (b1, b2, b3, b4):
         for bar in bars:

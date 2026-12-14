@@ -451,7 +451,7 @@ def _plot_figure_c(abl_summary: dict, dur_summary: dict, order: list[str], fig_c
         "w/o Mahalanobis Gate",
         "w/o Tier-2 Anat. Gate",
         "w/o Anti-Swap Gate",
-        "Gated+Damped World CV",
+        "Maha-Gated World CV",
         "World CV-Kalman",
     ]
     maes = [abl_summary[k]["mos_ml_mae"] for k in order]
@@ -473,7 +473,7 @@ def _plot_figure_c(abl_summary: dict, dur_summary: dict, order: list[str], fig_c
     for m_lbl, m_key, color, marker, ls, y_off in (
         ("Offline Spline", "Spline", "#1f77b4", "s", "-.", 0.22),
         ("World CV-Kalman", "CV-Kalman", "#ff7f0e", "^", ":", -0.42),
-        ("Gated+Damped World CV", "Gated-CV", "#9467bd", "d", "--", 0.22),
+        ("Maha-Gated World CV", "Gated-CV", "#9467bd", "d", "--", 0.22),
         ("Proposed Turn-IMM", "Turn-IMM", "#2ca02c", "o", "-", 0.22),
     ):
         ys = [dur_summary[dk][m_key]["mos_ml_mae"] for dk in d_keys]

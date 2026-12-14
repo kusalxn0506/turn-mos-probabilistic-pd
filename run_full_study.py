@@ -625,7 +625,7 @@ def plot_clinical_retention(clin_100: dict, det_100: dict, det_33: dict, out_pat
 
     ax2.set_title("Frame-Rate Robustness Under Limb-Swap (N=593 Turns)")
     ax2.set_xticks(x)
-    ax2.set_xticklabels(["Offline\nSpline", "World\nCV-Kalman", "Gated\nWorld CV", "Proposed\nTurn-IMM"])
+    ax2.set_xticklabels(["Offline\nSpline", "World\nCV-Kalman", "Maha-Gated\nWorld CV", "Proposed\nTurn-IMM"])
     ax2.set_ylabel(r"Turning Outer-Lateral $\mathrm{MoS}_{\mathrm{ML}}$ MAE (cm)")
     ax2.set_ylim(0, max(mae_100 + mae_33) + 1.2)
     ax2.grid(True, axis="y", alpha=0.25)

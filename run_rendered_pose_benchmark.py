@@ -1,15 +1,15 @@
-# Track B5: Post-Freeze Blind Rendered-Video + Off-the-Shelf Pose Estimator Benchmark
+# Track B5: Post-Freeze Rendered-Video + Off-the-Shelf Pose Estimator Benchmark
 #
-# Pre-Registered Protocol & Falsifiable Win Criteria (Locked Before Execution):
-# - Tracker Codebase: Strictly frozen at Track A commit `27eb262` (`src/imm_filter.py`, ZERO edits).
+# Protocol Locked Prior to Execution Without Tracker Re-Tuning:
+# - Tracker Codebase: Strictly frozen at Track A commit `27eb262` (`TurnIMMOnlineTracker`, ZERO edits).
 # - Zero Synthetic Corruption: 100% of pose errors, visibility drops, depth drift, and L/R leg swaps
 #   originate organically from Google MediaPipe `PoseLandmarker Heavy` (VIDEO mode) running on
 #   pure-NumPy Lambertian-shaded SMPL Linear Blend Skinning (LBS) mesh renderings (`512x512`, uniform
 #   neutral trousers on both legs with zero L/R color cue).
-# - Untouched Blind Subject Cohort (N = 40 distinct subjects, 1 turn/subject):
-#     * 20 untouched KUL-DT-T subjects at 33.33 Hz (excluding the 5 geometry-pilot subjects
-#       P001, P003, P004, P005, P007 so all 20 KUL subjects are strictly unseen).
-#     * 20 untouched E-LC subjects at 30.00 Hz (10 OFF + 10 ON levodopa, deduplicated walks).
+# - Rendered-Video Subject Cohort (N = 40 distinct subjects drawn from CARE-PD, 1 turn/subject):
+#     * 20 KUL-DT-T subjects at 33.33 Hz (excluding the 5 geometry-pilot subjects P001, P003,
+#       P004, P005, P007; underlying people overlap Stage 1 MoCap, while videos & detector errors are unseen).
+#     * 20 E-LC subjects at 30.00 Hz (10 OFF + 10 ON levodopa, deduplicated walks).
 # - Two Calibrated Clinical Camera Modalities (4.4 s clips centered on peak yaw rate):
 #     * Modality A (`1cam_mono`): Single corridor camera (+15 deg oblique, 3.6 m, 1.35 m height) ->
 #       MediaPipe 3D world landmarks + strictly causal per-frame 2D-3D linear PnP lift (`sigma_meas = 0.025 m`).
@@ -445,7 +445,7 @@ def _eval_modality(
 
     # Frozen causal trackers (same sigma_meas across all 3)
     cv_out = reconstruct_world_cv_kalman_causal(j_obs, c_obs, fps=fps, sigma_meas=sigma_meas, use_tier2_gate=False)
-    gcv_out = reconstruct_world_cv_kalman_causal(j_obs, c_obs, fps=fps, sigma_meas=sigma_meas, use_tier2_gate=True)
+    gcv_out = reconstruct_world_cv_kalman_causal(j_obs, c_obs, fps=fps, sigma_meas=sigma_meas, use_tier2_gate=True, coast_tau=0.14)
     imm_out = reconstruct_turn_aware_imm(j_obs, c_obs, fps=fps, sigma_meas=sigma_meas)
 
     mc_out = propagate_mc_mos(imm_out, n_samples=MC_SAMPLES, sigma_meas=sigma_meas, seed=seed)
@@ -934,7 +934,7 @@ def _make_figure(summary: dict, strip_frames: dict, out_png: Path) -> None:
     ax1.set_xticks(x)
     ax1.set_xticklabels(m_lbls, fontsize=8.2)
     ax1.set_ylabel(r"Turning Outer-Lateral $\mathrm{MoS}_{\mathrm{ML}}$ MAE (cm)", fontsize=8.8)
-    ax1.set_title("B. Post-Freeze Blind Accuracy (N=40 Subjects)", fontsize=9.2, fontweight="bold")
+    ax1.set_title("B. Post-Freeze Video Accuracy (N=40 Subjects)", fontsize=9.2, fontweight="bold")
     ax1.set_ylim(0, max(y_2c + y_1c) * 1.22)
     ax1.grid(True, axis="y", alpha=0.25)
     ax1.legend(loc="upper left", fontsize=7.6)
