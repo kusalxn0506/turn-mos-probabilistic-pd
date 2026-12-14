@@ -799,12 +799,25 @@ def _print_summary(payload: dict) -> None:
     print("=" * 112)
 
 
+def _sanitize_json(obj):
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json(v) for v in obj]
+    if isinstance(obj, (float, np.floating)):
+        v = float(obj)
+        return None if not np.isfinite(v) else v
+    return obj
+
+
 def main():
+    import sys
+    fresh = "--fresh" in sys.argv
     t0 = time.time()
     n_workers = min(10, os.cpu_count() or 4)
     Path("outputs").mkdir(exist_ok=True)
     out_path = Path("outputs/imm_vs_1mode_audit.json")
-    payload = json.loads(out_path.read_text()) if out_path.exists() else {
+    payload = json.loads(out_path.read_text()) if (out_path.exists() and not fresh) else {
         "mos_ml_mode": "outer_lateral",
         "strictly_causal": True,
         "mc_samples": MC_SAMPLES,
@@ -813,7 +826,7 @@ def main():
     }
 
     def _save():
-        out_path.write_text(json.dumps(payload, indent=2))
+        out_path.write_text(json.dumps(_sanitize_json(payload), indent=2, allow_nan=False))
 
     j_rest, parents = load_smpl_skeleton("models/smpl/SMPL_NEUTRAL.pkl")
 
