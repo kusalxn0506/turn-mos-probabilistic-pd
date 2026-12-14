@@ -125,6 +125,10 @@ def _process_single_trial(task: tuple) -> dict | None:
         vis_mask[-buf:] = False
         vis_all = np.where(vis_mask)[0]
         vis_sub = vis_all[:: (5 if stride == 1 else 2)]
+        whole_fr = np.arange(buf, len(j_ref) - buf)
+        pk_local = int(round(peak_t_100 / stride))
+        half_3s = max(int(round(1.5 * fps)), 1)
+        turn3s_fr = np.arange(max(buf, pk_local - half_3s), min(len(j_ref) - buf, pk_local + half_3s))
 
         # 1. Offline Non-Causal Spline
         sp_pos, sp_vel = reconstruct_spline(j_obs, valid_swap, occ_joints, fps)
@@ -190,6 +194,8 @@ def _process_single_trial(task: tuple) -> dict | None:
                 "flip_occ": float(np.mean(flips[occ_fr]) * 100.0),
                 "flip_reacq": float(np.mean(flips[reacq_fr]) * 100.0),
                 "min_mos_ml_cm": float(np.percentile(rec_ml[eval_fr], 5) * 100.0),
+                "min_mos_ml_turn3s_cm": float(np.percentile(rec_ml[turn3s_fr], 5) * 100.0),
+                "min_mos_ml_whole_cm": float(np.percentile(rec_ml[whole_fr], 5) * 100.0),
             }
 
         out[tag] = {
@@ -200,6 +206,8 @@ def _process_single_trial(task: tuple) -> dict | None:
                 "Turn-IMM": _det_metrics(imm_out["rec_pos"], imm_bio),
             },
             "gt_min_mos_ml_cm": float(np.percentile(ml_ref[eval_fr], 5) * 100.0),
+            "gt_min_mos_ml_turn3s_cm": float(np.percentile(ml_ref[turn3s_fr], 5) * 100.0),
+            "gt_min_mos_ml_whole_cm": float(np.percentile(ml_ref[whole_fr], 5) * 100.0),
             "mos_ref": ml_ref.astype(np.float32),
             "mc_med": mc_out["median"].astype(np.float32),
             "mc_std": mc_out["std"].astype(np.float32),
@@ -261,15 +269,37 @@ def run_subject_loso_conformal(records: list[dict], tag: str) -> dict:
         level = min(1.0, np.ceil((n + 1) * (1.0 - alpha)) / n)
         return float(np.quantile(arr, level))
 
+    def _cluster_weighted_q(subj_arrays: list[np.ndarray], alpha: float) -> float:
+        """Equal-subject-weight cluster conformal quantile across S held-in subjects."""
+        valid = [a for a in subj_arrays if len(a) > 0]
+        n_s = len(valid)
+        vals = np.concatenate(valid)
+        wts = np.concatenate([np.full(len(a), 1.0 / (n_s * len(a)), dtype=np.float64) for a in valid])
+        order = np.argsort(vals)
+        vals_s = vals[order]
+        cdf = np.cumsum(wts[order])
+        level = 1.0 - alpha
+        idx = int(np.searchsorted(cdf, level, side="left"))
+        return float(vals_s[min(idx, len(vals_s) - 1)])
+
     subj_mults = {}
+    subj_mults_cw = {}
     for s_hold in subjects:
-        sc_c = np.concatenate([v for s, v in subj_clean_cat.items() if s != s_hold and len(v) > 0])
-        sc_d = np.concatenate([v for s, v in subj_dist_cat.items() if s != s_hold and len(v) > 0])
+        sc_c_list = [v for s, v in subj_clean_cat.items() if s != s_hold and len(v) > 0]
+        sc_d_list = [v for s, v in subj_dist_cat.items() if s != s_hold and len(v) > 0]
+        sc_c = np.concatenate(sc_c_list)
+        sc_d = np.concatenate(sc_d_list)
         subj_mults[s_hold] = (
             _conf_q(sc_c, 0.10),
             _conf_q(sc_c, 0.05),
             _conf_q(sc_d, 0.10),
             _conf_q(sc_d, 0.05),
+        )
+        subj_mults_cw[s_hold] = (
+            _cluster_weighted_q(sc_c_list, 0.10),
+            _cluster_weighted_q(sc_c_list, 0.05),
+            _cluster_weighted_q(sc_d_list, 0.10),
+            _cluster_weighted_q(sc_d_list, 0.05),
         )
 
     agg = {
@@ -277,7 +307,9 @@ def run_subject_loso_conformal(records: list[dict], tag: str) -> dict:
             "y": [], "med": [], "cv": [], "subj": [],
             "lo90_raw": [], "hi90_raw": [], "lo95_raw": [], "hi95_raw": [],
             "lo90_cal": [], "hi90_cal": [], "lo95_cal": [], "hi95_cal": [],
-            "p_u_raw": [], "p_u_cal": [], "crps_raw": [], "crps_cal": [],
+            "lo90_cw": [], "hi90_cw": [], "lo95_cw": [], "hi95_cw": [],
+            "p_u_raw": [], "p_u_cal": [], "p_u_cw": [],
+            "crps_raw": [], "crps_cal": [], "crps_cw": [],
             "label_is_freezer": [],
         }
         for regime in ("vis", "eval", "occ")
@@ -286,6 +318,7 @@ def run_subject_loso_conformal(records: list[dict], tag: str) -> dict:
     for r in records:
         d = r[tag]
         q90_c, q95_c, q90_d, q95_d = subj_mults[r["subj_id"]]
+        cw90_c, cw95_c, cw90_d, cw95_d = subj_mults_cw[r["subj_id"]]
         is_f = (r["label"] == "freezer")
 
         for regime, idx_key, samp_key in (
@@ -302,20 +335,23 @@ def run_subject_loso_conformal(records: list[dict], tag: str) -> dict:
 
             k90 = np.where(dm, q90_d, q90_c)
             k95 = np.where(dm, q95_d, q95_c)
-
-            lo90_cal = med - k90 * std
-            hi90_cal = med + k90 * std
-            lo95_cal = med - k95 * std
-            hi95_cal = med + k95 * std
-
-            # Unclamped scale aligns p_u_cal and CRPS with conformal intervals in both visible and occluded regimes
+            lo90_cal, hi90_cal = med - k90 * std, med + k90 * std
+            lo95_cal, hi95_cal = med - k95 * std, med + k95 * std
             spread_mult = k90 / 1.64485
             samps_cal = med[:, None] + spread_mult[:, None] * (samps - med[:, None])
 
+            kcw90 = np.where(dm, cw90_d, cw90_c)
+            kcw95 = np.where(dm, cw95_d, cw95_c)
+            lo90_cw, hi90_cw = med - kcw90 * std, med + kcw90 * std
+            lo95_cw, hi95_cw = med - kcw95 * std, med + kcw95 * std
+            samps_cw = med[:, None] + (kcw90 / 1.64485)[:, None] * (samps - med[:, None])
+
             p_u_raw = d["mc_p_u"][idx].astype(np.float64)
             p_u_cal = np.mean(samps_cal < 0.0, axis=1)
+            p_u_cw = np.mean(samps_cw < 0.0, axis=1)
             crps_raw = compute_empirical_crps(samps, y)
             crps_cal = compute_empirical_crps(samps_cal, y)
+            crps_cw = compute_empirical_crps(samps_cw, y)
 
             entry = {
                 "y": y, "med": med, "cv": cv,
@@ -326,8 +362,10 @@ def run_subject_loso_conformal(records: list[dict], tag: str) -> dict:
                 "hi95_raw": d["mc_q975"][idx].astype(np.float64),
                 "lo90_cal": lo90_cal, "hi90_cal": hi90_cal,
                 "lo95_cal": lo95_cal, "hi95_cal": hi95_cal,
-                "p_u_raw": p_u_raw, "p_u_cal": p_u_cal,
-                "crps_raw": crps_raw, "crps_cal": crps_cal,
+                "lo90_cw": lo90_cw, "hi90_cw": hi90_cw,
+                "lo95_cw": lo95_cw, "hi95_cw": hi95_cw,
+                "p_u_raw": p_u_raw, "p_u_cal": p_u_cal, "p_u_cw": p_u_cw,
+                "crps_raw": crps_raw, "crps_cal": crps_cal, "crps_cw": crps_cw,
                 "label_is_freezer": np.full(len(y), is_f, dtype=bool),
             }
             for k, v in entry.items():
@@ -344,8 +382,8 @@ def run_subject_loso_conformal(records: list[dict], tag: str) -> dict:
     }
 
 
-def compute_regime_summary(data: dict, calibrated: bool = True, mask: np.ndarray | None = None) -> dict:
-    """Compute probabilistic calibration, per-subject coverage spread, ECE, Brier, AUROC, and Abstention."""
+def compute_regime_summary(data: dict, calibrated: bool | str = True, mask: np.ndarray | None = None) -> dict:
+    """Compute probabilistic calibration, per-subject coverage spread, ECE, Brier/BSS, AUROC/AUPRC, and Abstention."""
     if mask is None:
         mask = np.ones(len(data["y"]), dtype=bool)
 
@@ -353,7 +391,10 @@ def compute_regime_summary(data: dict, calibrated: bool = True, mask: np.ndarray
     med = data["med"][mask]
     cv = data["cv"][mask]
     subjs = data["subj"][mask]
-    suf = "cal" if calibrated else "raw"
+    if isinstance(calibrated, str):
+        suf = calibrated
+    else:
+        suf = "cal" if calibrated else "raw"
 
     lo90 = data[f"lo90_{suf}"][mask]
     hi90 = data[f"hi90_{suf}"][mask]
@@ -384,10 +425,16 @@ def compute_regime_summary(data: dict, calibrated: bool = True, mask: np.ndarray
 
     raw_flip_rate = float(np.mean(imm_flip))
     flip_auprc = float(compute_pr_auc(imm_flip, u_score))
-    flip_auprc_lift = float(flip_auprc / raw_flip_rate) if (raw_flip_rate > 0.0 and not np.isnan(flip_auprc)) else float("nan")
+    flip_auprc_lift = float(flip_auprc / raw_flip_rate) if (raw_flip_rate > 0.0 and not np.isnan(flip_auprc)) else None
+    p_bar = float(np.mean(y_u))
+    brier_mc = float(np.mean((p_u - y_u) ** 2))
+    brier_clim = float(p_bar * (1.0 - p_bar))
+    bss = float(1.0 - brier_mc / brier_clim) if brier_clim > 1e-12 else None
+    unstable_auprc = float(compute_pr_auc(y_u > 0.5, p_u))
 
     return {
         "n_frames": int(n_tot),
+        "neg_base_rate": float(p_bar * 100.0),
         "picp90": float(np.mean(in90) * 100.0),
         "picp95": float(np.mean((y >= lo95) & (y <= hi95)) * 100.0),
         "subj_picp90_mean": float(np.mean(subj_covs)),
@@ -397,10 +444,13 @@ def compute_regime_summary(data: dict, calibrated: bool = True, mask: np.ndarray
         "mpiw95": float(np.mean(hi95 - lo95) * 100.0),
         "crps_cm": float(np.mean(crps) * 100.0),
         "brier_cv": float(np.mean(cv_flip)),
-        "brier_mc": float(np.mean((p_u - y_u) ** 2)),
+        "brier_mc": brier_mc,
+        "brier_clim": brier_clim,
+        "brier_skill_score": bss,
         "ece": float(ece),
+        "unstable_auprc": None if np.isnan(unstable_auprc) else unstable_auprc,
         "flip_auroc": float(compute_roc_auc(imm_flip, u_score)),
-        "flip_auprc": flip_auprc,
+        "flip_auprc": None if np.isnan(flip_auprc) else flip_auprc,
         "flip_auprc_lift": flip_auprc_lift,
         "raw_flip": float(raw_flip_rate * 100.0),
         "safe_flip": res_flip,
@@ -681,20 +731,22 @@ def main():
 
         prob_summary = {}
         for row_name, reg_key, use_cal in (
-            ("Raw MC (Visible)", "vis", False),
-            ("Raw MC (Occ+Reacq)", "eval", False),
-            ("LOSO Conformal (Visible)", "vis", True),
-            ("LOSO Conformal (Occ+Reacq)", "eval", True),
-            ("LOSO Conformal (Occ Only)", "occ", True),
+            ("Raw MC (Visible)", "vis", "raw"),
+            ("Raw MC (Occ+Reacq)", "eval", "raw"),
+            ("LOSO Conformal (Visible)", "vis", "cal"),
+            ("LOSO Conformal (Occ+Reacq)", "eval", "cal"),
+            ("LOSO Conformal (Occ Only)", "occ", "cal"),
+            ("Cluster-Weighted LOSO (Visible)", "vis", "cw"),
+            ("Cluster-Weighted LOSO (Occ+Reacq)", "eval", "cw"),
         ):
             s = compute_regime_summary(agg[reg_key], calibrated=use_cal)
             prob_summary[row_name] = s
             print(
-                f"{row_name:<31} | {s['picp90']:5.1f}/{s['picp95']:5.1f}% | "
+                f"{row_name:<33} | {s['picp90']:5.1f}/{s['picp95']:5.1f}% | "
                 f"{s['subj_picp90_mean']:4.1f}({s['subj_picp90_std']:4.1f}) | "
                 f"{s['mpiw90']:4.1f}/{s['mpiw95']:4.1f} cm | {s['crps_cm']:4.2f} cm | "
-                f"{s['brier_cv']:.4f}->{s['brier_mc']:.4f} | {s['ece']:.3f} | "
-                f"{s['flip_auroc']:5.3f}/{s['flip_auprc']:5.3f} | {s['raw_flip']:4.2f}%->{s['safe_flip']:4.2f}% ({s['flag_rate']:4.1f}%)"
+                f"{s['brier_cv']:.4f}->{s['brier_mc']:.4f} | {s['ece']:.3f} (neg={s['neg_base_rate']:4.2f}%, BSS={s['brier_skill_score']:+.2f}) | "
+                f"{s['flip_auroc']:5.3f}/{(s['flip_auprc'] or 0.0):5.3f} | {s['raw_flip']:4.2f}%->{s['safe_flip']:4.2f}% ({s['flag_rate']:4.1f}%)"
             )
 
         print("-" * 142)
@@ -741,9 +793,19 @@ def main():
     summary_export["clinical_retention_100hz"] = {k: v for k, v in clin_100.items() if k != "raw_subject_arrays"}
     summary_export["clinical_retention_33hz"] = {k: v for k, v in clin_33.items() if k != "raw_subject_arrays"}
 
+    def _sanitize_json(obj):
+        if isinstance(obj, dict):
+            return {k: _sanitize_json(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_sanitize_json(v) for v in obj]
+        if isinstance(obj, (float, np.floating)):
+            v = float(obj)
+            return None if not np.isfinite(v) else v
+        return obj
+
     json_path = Path("outputs/full_study_summary.json")
     with open(json_path, "w") as f:
-        json.dump(summary_export, f, indent=2)
+        json.dump(_sanitize_json(summary_export), f, indent=2, allow_nan=False)
 
     print(f"\nSaved Figure A -> {fig_a}")
     print(f"Saved Figure B -> {fig_b}")
