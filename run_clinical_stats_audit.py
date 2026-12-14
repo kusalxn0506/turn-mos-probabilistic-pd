@@ -53,11 +53,27 @@ def _kul_det_worker(task):
     out = {"subj_id": res["subj_id"], "label": res["label"]}
     for tag in ("100hz", "33hz"):
         out[tag] = {
-            "Ground-Truth": res[tag]["gt_min_mos_ml_cm"],
-            "Spline": res[tag]["det"]["Spline"]["min_mos_ml_cm"],
-            "CV-Kalman": res[tag]["det"]["CV-Kalman"]["min_mos_ml_cm"],
-            "Gated-CV": res[tag]["det"]["Gated-CV"]["min_mos_ml_cm"],
-            "Turn-IMM": res[tag]["det"]["Turn-IMM"]["min_mos_ml_cm"],
+            "eval_0.7s": {
+                "Ground-Truth": res[tag]["gt_min_mos_ml_cm"],
+                "Spline": res[tag]["det"]["Spline"]["min_mos_ml_cm"],
+                "CV-Kalman": res[tag]["det"]["CV-Kalman"]["min_mos_ml_cm"],
+                "Gated-CV": res[tag]["det"]["Gated-CV"]["min_mos_ml_cm"],
+                "Turn-IMM": res[tag]["det"]["Turn-IMM"]["min_mos_ml_cm"],
+            },
+            "turn_3s": {
+                "Ground-Truth": res[tag]["gt_min_mos_ml_turn3s_cm"],
+                "Spline": res[tag]["det"]["Spline"]["min_mos_ml_turn3s_cm"],
+                "CV-Kalman": res[tag]["det"]["CV-Kalman"]["min_mos_ml_turn3s_cm"],
+                "Gated-CV": res[tag]["det"]["Gated-CV"]["min_mos_ml_turn3s_cm"],
+                "Turn-IMM": res[tag]["det"]["Turn-IMM"]["min_mos_ml_turn3s_cm"],
+            },
+            "whole_turn": {
+                "Ground-Truth": res[tag]["gt_min_mos_ml_whole_cm"],
+                "Spline": res[tag]["det"]["Spline"]["min_mos_ml_whole_cm"],
+                "CV-Kalman": res[tag]["det"]["CV-Kalman"]["min_mos_ml_whole_cm"],
+                "Gated-CV": res[tag]["det"]["Gated-CV"]["min_mos_ml_whole_cm"],
+                "Turn-IMM": res[tag]["det"]["Turn-IMM"]["min_mos_ml_whole_cm"],
+            },
         }
     return out
 
@@ -72,11 +88,27 @@ def _elc_det_worker(task):
         item = {"subj_id": r["subj_id"], "label": r["label"], "medication": r["medication"]}
         for tag in ("120hz", "30hz"):
             item[tag] = {
-                "Ground-Truth": r[tag]["gt_min_mos_ml_cm"],
-                "Spline": r[tag]["det"]["Spline"]["min_mos_ml_cm"],
-                "CV-Kalman": r[tag]["det"]["CV-Kalman"]["min_mos_ml_cm"],
-                "Gated-CV": r[tag]["det"]["Gated-CV"]["min_mos_ml_cm"],
-                "Turn-IMM": r[tag]["det"]["Turn-IMM"]["min_mos_ml_cm"],
+                "eval_0.7s": {
+                    "Ground-Truth": r[tag]["gt_min_mos_ml_cm"],
+                    "Spline": r[tag]["det"]["Spline"]["min_mos_ml_cm"],
+                    "CV-Kalman": r[tag]["det"]["CV-Kalman"]["min_mos_ml_cm"],
+                    "Gated-CV": r[tag]["det"]["Gated-CV"]["min_mos_ml_cm"],
+                    "Turn-IMM": r[tag]["det"]["Turn-IMM"]["min_mos_ml_cm"],
+                },
+                "turn_3s": {
+                    "Ground-Truth": r[tag]["gt_min_mos_ml_turn3s_cm"],
+                    "Spline": r[tag]["det"]["Spline"]["min_mos_ml_turn3s_cm"],
+                    "CV-Kalman": r[tag]["det"]["CV-Kalman"]["min_mos_ml_turn3s_cm"],
+                    "Gated-CV": r[tag]["det"]["Gated-CV"]["min_mos_ml_turn3s_cm"],
+                    "Turn-IMM": r[tag]["det"]["Turn-IMM"]["min_mos_ml_turn3s_cm"],
+                },
+                "whole_turn": {
+                    "Ground-Truth": r[tag]["gt_min_mos_ml_whole_cm"],
+                    "Spline": r[tag]["det"]["Spline"]["min_mos_ml_whole_cm"],
+                    "CV-Kalman": r[tag]["det"]["CV-Kalman"]["min_mos_ml_whole_cm"],
+                    "Gated-CV": r[tag]["det"]["Gated-CV"]["min_mos_ml_whole_cm"],
+                    "Turn-IMM": r[tag]["det"]["Turn-IMM"]["min_mos_ml_whole_cm"],
+                },
             }
         slim.append(item)
     return slim
@@ -308,41 +340,14 @@ def main():
             elc_recs.extend(bl)
     print(f"  E-LC complete: {len(elc_recs)} bouts across {len({r['subj_id'] for r in elc_recs})} subjects ({time.time() - t1:.1f}s)\n")
 
-    results = {"mos_ml_mode": "outer_lateral", "strictly_causal": True, "kul_dt_t": {}, "e_lc": {}}
-
-    for tag, rate_lbl in (("100hz", "100 Hz"), ("33hz", "33.3 Hz")):
-        print("=" * 112)
-        print(f"KUL-DT-T CLINICAL AUDIT — FREEZER vs. NON-FREEZER ({rate_lbl}, N={len(kul_recs)} turns, 27 subjects)")
-        print("=" * 112)
-        print(f"{'Method':<14} | {'Bout MWU p':>11} | {'Subj MWU p':>11} | {'Subj t-test p':>13} | {'LMM beta ± SE (cm)':>20} | {'LMM LRT p':>10} | {'ICC':>5}")
-        print("-" * 112)
-        results["kul_dt_t"][tag] = {}
-        for m in METHODS:
-            y = np.array([r[tag][m] for r in kul_recs], dtype=np.float64)
-            is_f = np.array([1.0 if r["label"] == "freezer" else 0.0 for r in kul_recs], dtype=np.float64)
-            subjs = [r["subj_id"] for r in kul_recs]
-
-            _, bout_p = mannwhitneyu(y[is_f == 1], y[is_f == 0], alternative="two-sided")
-            sf_vals, snf_vals = [], []
-            for s in sorted(set(subjs)):
-                vals = [r[tag][m] for r in kul_recs if r["subj_id"] == s]
-                lbl = next(r["label"] for r in kul_recs if r["subj_id"] == s)
-                (sf_vals if lbl == "freezer" else snf_vals).append(float(np.mean(vals)))
-            _, subj_mwu_p = mannwhitneyu(sf_vals, snf_vals, alternative="two-sided")
-            _, subj_t_p = ttest_ind(sf_vals, snf_vals, equal_var=False)
-
-            lmm = fit_random_intercept_lmm(y, is_f, subjs)
-            results["kul_dt_t"][tag][m] = {
-                "n_freezers": len(sf_vals), "n_nonfreezers": len(snf_vals),
-                "bout_mwu_p": float(bout_p), "subj_mwu_p": float(subj_mwu_p), "subj_welch_p": float(subj_t_p),
-                "subj_freezer_mean": float(np.mean(sf_vals)), "subj_nonfreezer_mean": float(np.mean(snf_vals)),
-                "lmm": lmm,
-            }
-            print(
-                f"{m:<14} | {bout_p:11.4g} | {subj_mwu_p:11.4g} | {subj_t_p:13.4g} | "
-                f"{lmm['beta_cm']:+8.2f} ± {lmm['se_cm']:5.2f} cm | {lmm['lrt_p']:10.4g} | {lmm['icc']:5.2f}"
-            )
-        print("=" * 112 + "\n")
+    results = {
+        "mos_ml_mode": "outer_lateral",
+        "strictly_causal": True,
+        "outcome_definition": "5th percentile of outer-lateral Hof MoS_ML within the specified turn window (cm)",
+        "windows": {},
+        "kul_dt_t": {},
+        "e_lc": {},
+    }
 
     elc_med = [r for r in elc_recs if r["medication"] in ("off", "on")]
     subjs_off = {r["subj_id"] for r in elc_med if r["medication"] == "off"}
@@ -357,79 +362,143 @@ def main():
         f"{len(paired_subjs)} PAIRED subjects ({len(elc_paired)} bouts: {n_p_off} OFF / {n_p_on} ON).\n"
     )
 
-    for tag, rate_lbl in (("120hz", "120 Hz"), ("30hz", "30.0 Hz")):
-        print("=" * 136)
-        print(f"E-LC CLINICAL AUDIT — OFF vs. ON LEVODOPA ({rate_lbl}, Full N={len(elc_med)} bouts | Paired-{len(paired_subjs)} N={len(elc_paired)} bouts)")
-        print("=" * 136)
-        print(
-            f"{'Method':<14} | {'Full LMM β±SE (LRT p)':>28} | {'Paired-17 LMM β±SE (LRT p)':>28} | "
-            f"{'Mundlak β_w / β_b (p_w / p_b)':>32} | {'Wilc p':>7} | {'Δρ vs GT':>8}"
-        )
-        print("-" * 136)
-        results["e_lc"][tag] = {
-            "n_total_med_bouts": len(elc_med),
-            "n_paired_subjects": len(paired_subjs),
-            "n_paired_bouts": len(elc_paired),
-            "n_paired_off_bouts": n_p_off,
-            "n_paired_on_bouts": n_p_on,
-            "n_off_subjects": len(subjs_off),
-            "n_on_subjects": len(subjs_on),
-            "methods": {},
-        }
+    for win_key, win_lbl in (
+        ("eval_0.7s", "0.70 s Mid-Pivot Occ+Reacq Window"),
+        ("turn_3s", "3.0 s Peak-Turn Window (+/-1.5 s)"),
+        ("whole_turn", "Whole Turn (~5.5 s Clip)"),
+    ):
+        win_res = {"kul_dt_t": {}, "e_lc": {}}
+        for tag, rate_lbl in (("100hz", "100 Hz"), ("33hz", "33.3 Hz")):
+            print("=" * 124)
+            print(f"KUL-DT-T CLINICAL AUDIT [{win_lbl}] — FREEZER vs. NON-FREEZER ({rate_lbl}, N={len(kul_recs)} turns, 27 subj)")
+            print("=" * 124)
+            print(f"{'Method':<14} | {'Subj ρ':>6} | {'Subj MAE':>8} | {'Subj MWU p':>10} | {'LMM beta ± SE (cm)':>20} | {'LMM LRT p':>10} | {'ICC':>5}")
+            print("-" * 124)
+            win_res["kul_dt_t"][tag] = {}
+            uniq_k = sorted({r["subj_id"] for r in kul_recs})
+            gt_s_k = np.array([np.mean([r[tag][win_key]["Ground-Truth"] for r in kul_recs if r["subj_id"] == s]) for s in uniq_k])
+            for m in METHODS:
+                y = np.array([r[tag][win_key][m] for r in kul_recs], dtype=np.float64)
+                is_f = np.array([1.0 if r["label"] == "freezer" else 0.0 for r in kul_recs], dtype=np.float64)
+                subjs = [r["subj_id"] for r in kul_recs]
 
-        gt_p_off = np.array([np.mean([r[tag]["Ground-Truth"] for r in elc_med if r["subj_id"] == s and r["medication"] == "off"]) for s in paired_subjs])
-        gt_p_on = np.array([np.mean([r[tag]["Ground-Truth"] for r in elc_med if r["subj_id"] == s and r["medication"] == "on"]) for s in paired_subjs])
-        gt_delta = gt_p_off - gt_p_on
+                _, bout_p = mannwhitneyu(y[is_f == 1], y[is_f == 0], alternative="two-sided")
+                sf_vals, snf_vals, all_s = [], [], []
+                for s in uniq_k:
+                    vals = [r[tag][win_key][m] for r in kul_recs if r["subj_id"] == s]
+                    lbl = next(r["label"] for r in kul_recs if r["subj_id"] == s)
+                    mv = float(np.mean(vals))
+                    all_s.append(mv)
+                    (sf_vals if lbl == "freezer" else snf_vals).append(mv)
+                all_s = np.array(all_s)
+                s_rho = 1.0 if m == "Ground-Truth" else float(spearmanr(gt_s_k, all_s).statistic)
+                s_mae = 0.0 if m == "Ground-Truth" else float(np.mean(np.abs(all_s - gt_s_k)))
+                _, subj_mwu_p = mannwhitneyu(sf_vals, snf_vals, alternative="two-sided")
+                _, subj_t_p = ttest_ind(sf_vals, snf_vals, equal_var=False)
 
-        for m in METHODS:
-            y = np.array([r[tag][m] for r in elc_med], dtype=np.float64)
-            is_off = np.array([1.0 if r["medication"] == "off" else 0.0 for r in elc_med], dtype=np.float64)
-            subjs = [r["subj_id"] for r in elc_med]
+                lmm = fit_random_intercept_lmm(y, is_f, subjs)
+                win_res["kul_dt_t"][tag][m] = {
+                    "n_freezers": len(sf_vals), "n_nonfreezers": len(snf_vals),
+                    "bout_mwu_p": float(bout_p), "subj_mwu_p": float(subj_mwu_p), "subj_welch_p": float(subj_t_p),
+                    "subj_freezer_mean": float(np.mean(sf_vals)), "subj_nonfreezer_mean": float(np.mean(snf_vals)),
+                    "subj_spearman_vs_gt": s_rho, "subj_mae_vs_gt_cm": s_mae,
+                    "lmm": lmm,
+                }
+                print(
+                    f"{m:<14} | {s_rho:6.3f} | {s_mae:5.2f} cm | {subj_mwu_p:10.4g} | "
+                    f"{lmm['beta_cm']:+8.2f} ± {lmm['se_cm']:5.2f} cm | {lmm['lrt_p']:10.4g} | {lmm['icc']:5.2f}"
+                )
+            print("=" * 124 + "\n")
 
-            y_p = np.array([r[tag][m] for r in elc_paired], dtype=np.float64)
-            is_off_p = np.array([1.0 if r["medication"] == "off" else 0.0 for r in elc_paired], dtype=np.float64)
-            subjs_p = [r["subj_id"] for r in elc_paired]
-
-            _, bout_p = mannwhitneyu(y[is_off == 1], y[is_off == 0], alternative="two-sided")
-            p_off = np.array([np.mean([r[tag][m] for r in elc_med if r["subj_id"] == s and r["medication"] == "off"]) for s in paired_subjs])
-            p_on = np.array([np.mean([r[tag][m] for r in elc_med if r["subj_id"] == s and r["medication"] == "on"]) for s in paired_subjs])
-            p_delta = p_off - p_on
-            _, wilc_p = wilcoxon(p_off, p_on, alternative="two-sided") if len(paired_subjs) >= 5 else (np.nan, np.nan)
-            _, pt_p = ttest_rel(p_off, p_on) if len(paired_subjs) >= 5 else (np.nan, np.nan)
-            delta_rho = 1.0 if m == "Ground-Truth" else float(spearmanr(gt_delta, p_delta).statistic)
-            delta_mae = 0.0 if m == "Ground-Truth" else float(np.mean(np.abs(p_delta - gt_delta)))
-
-            lmm = fit_random_intercept_lmm(y, is_off, subjs)
-            lmm_paired = fit_random_intercept_lmm(y_p, is_off_p, subjs_p)
-            mundlak = fit_mundlak_within_between_lmm(y, is_off, subjs)
-
-            results["e_lc"][tag]["methods"][m] = {
-                "bout_mwu_p": float(bout_p),
-                "paired_wilcoxon_p": float(wilc_p),
-                "paired_t_p": float(pt_p),
-                "paired_diff_off_minus_on_cm": float(np.mean(p_delta)),
-                "paired_diff_sd_cm": float(np.std(p_delta, ddof=1)),
-                "paired_diff_median_cm": float(np.median(p_delta)),
-                "paired_diff_iqr_cm": [float(np.percentile(p_delta, 25)), float(np.percentile(p_delta, 75))],
-                "paired_n_positive_off_gt_on": int(np.sum(p_delta > 0.0)),
-                "paired_delta_spearman_vs_gt": delta_rho,
-                "paired_delta_mae_vs_gt_cm": delta_mae,
-                "lmm": lmm,
-                "lmm_paired17": lmm_paired,
-                "lmm_mundlak": mundlak,
-            }
+        for tag, rate_lbl in (("120hz", "120 Hz"), ("30hz", "30.0 Hz")):
+            print("=" * 136)
+            print(f"E-LC CLINICAL AUDIT [{win_lbl}] — OFF vs. ON ({rate_lbl}, Full N={len(elc_med)} | Paired-{len(paired_subjs)} N={len(elc_paired)})")
+            print("=" * 136)
             print(
-                f"{m:<14} | {lmm['beta_cm']:+5.2f}±{lmm['se_cm']:4.2f} ({lmm['lrt_p']:9.3g}) | "
-                f"{lmm_paired['beta_cm']:+5.2f}±{lmm_paired['se_cm']:4.2f} ({lmm_paired['lrt_p']:9.3g}) | "
-                f"{mundlak['beta_within_cm']:+5.2f}/{mundlak['beta_between_cm']:+5.2f} ({mundlak['lrt_within_p']:6.3g}/{mundlak['lrt_between_p']:6.3g}) | "
-                f"{wilc_p:7.4f} | {delta_rho:8.3f}"
+                f"{'Method':<14} | {'Full LMM β±SE (LRT p)':>28} | {'Paired-17 LMM β±SE (LRT p)':>28} | "
+                f"{'Mundlak β_w / β_b (p_w / p_b)':>32} | {'Wilc p':>7} | {'Δρ / ΔMAE':>13}"
             )
-        print("=" * 136 + "\n")
+            print("-" * 136)
+            win_res["e_lc"][tag] = {
+                "n_total_med_bouts": len(elc_med),
+                "n_paired_subjects": len(paired_subjs),
+                "n_paired_bouts": len(elc_paired),
+                "n_paired_off_bouts": n_p_off,
+                "n_paired_on_bouts": n_p_on,
+                "n_off_subjects": len(subjs_off),
+                "n_on_subjects": len(subjs_on),
+                "methods": {},
+            }
+
+            gt_p_off = np.array([np.mean([r[tag][win_key]["Ground-Truth"] for r in elc_med if r["subj_id"] == s and r["medication"] == "off"]) for s in paired_subjs])
+            gt_p_on = np.array([np.mean([r[tag][win_key]["Ground-Truth"] for r in elc_med if r["subj_id"] == s and r["medication"] == "on"]) for s in paired_subjs])
+            gt_delta = gt_p_off - gt_p_on
+
+            for m in METHODS:
+                y = np.array([r[tag][win_key][m] for r in elc_med], dtype=np.float64)
+                is_off = np.array([1.0 if r["medication"] == "off" else 0.0 for r in elc_med], dtype=np.float64)
+                subjs = [r["subj_id"] for r in elc_med]
+
+                y_p = np.array([r[tag][win_key][m] for r in elc_paired], dtype=np.float64)
+                is_off_p = np.array([1.0 if r["medication"] == "off" else 0.0 for r in elc_paired], dtype=np.float64)
+                subjs_p = [r["subj_id"] for r in elc_paired]
+
+                _, bout_p = mannwhitneyu(y[is_off == 1], y[is_off == 0], alternative="two-sided")
+                p_off = np.array([np.mean([r[tag][win_key][m] for r in elc_med if r["subj_id"] == s and r["medication"] == "off"]) for s in paired_subjs])
+                p_on = np.array([np.mean([r[tag][win_key][m] for r in elc_med if r["subj_id"] == s and r["medication"] == "on"]) for s in paired_subjs])
+                p_delta = p_off - p_on
+                _, wilc_p = wilcoxon(p_off, p_on, alternative="two-sided") if len(paired_subjs) >= 5 else (np.nan, np.nan)
+                _, pt_p = ttest_rel(p_off, p_on) if len(paired_subjs) >= 5 else (np.nan, np.nan)
+                delta_rho = 1.0 if m == "Ground-Truth" else float(spearmanr(gt_delta, p_delta).statistic)
+                delta_mae = 0.0 if m == "Ground-Truth" else float(np.mean(np.abs(p_delta - gt_delta)))
+
+                lmm = fit_random_intercept_lmm(y, is_off, subjs)
+                lmm_paired = fit_random_intercept_lmm(y_p, is_off_p, subjs_p)
+                mundlak = fit_mundlak_within_between_lmm(y, is_off, subjs)
+
+                win_res["e_lc"][tag]["methods"][m] = {
+                    "bout_mwu_p": float(bout_p),
+                    "paired_wilcoxon_p": float(wilc_p),
+                    "paired_t_p": float(pt_p),
+                    "paired_diff_off_minus_on_cm": float(np.mean(p_delta)),
+                    "paired_diff_sd_cm": float(np.std(p_delta, ddof=1)),
+                    "paired_diff_median_cm": float(np.median(p_delta)),
+                    "paired_diff_iqr_cm": [float(np.percentile(p_delta, 25)), float(np.percentile(p_delta, 75))],
+                    "paired_n_positive_off_gt_on": int(np.sum(p_delta > 0.0)),
+                    "paired_delta_spearman_vs_gt": delta_rho,
+                    "paired_delta_mae_vs_gt_cm": delta_mae,
+                    "lmm": lmm,
+                    "lmm_paired17": lmm_paired,
+                    "lmm_mundlak": mundlak,
+                }
+                print(
+                    f"{m:<14} | {lmm['beta_cm']:+5.2f}±{lmm['se_cm']:4.2f} ({lmm['lrt_p']:9.3g}) | "
+                    f"{lmm_paired['beta_cm']:+5.2f}±{lmm_paired['se_cm']:4.2f} ({lmm_paired['lrt_p']:9.3g}) | "
+                    f"{mundlak['beta_within_cm']:+5.2f}/{mundlak['beta_between_cm']:+5.2f} ({mundlak['lrt_within_p']:6.3g}/{mundlak['lrt_between_p']:6.3g}) | "
+                    f"{wilc_p:7.4f} | {delta_rho:+6.3f}/{delta_mae:4.2f}"
+                )
+            print("=" * 136 + "\n")
+
+        results["windows"][win_key] = win_res
+
+    # Backward-compatible top-level mirrors point to eval_0.7s
+    results["kul_dt_t"] = results["windows"]["eval_0.7s"]["kul_dt_t"]
+    results["e_lc"] = results["windows"]["eval_0.7s"]["e_lc"]
+
+    def _sanitize_json(obj):
+        if isinstance(obj, dict):
+            return {k: _sanitize_json(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_sanitize_json(v) for v in obj]
+        if isinstance(obj, (float, np.floating)):
+            v = float(obj)
+            return None if not np.isfinite(v) else v
+        return obj
 
     out_p = Path("outputs/clinical_stats_audit.json")
     with open(out_p, "w") as f:
-        json.dump(results, f, indent=2)
-    print(f"Saved repeated-measures & LMM audit -> {out_p}")
+        json.dump(_sanitize_json(results), f, indent=2, allow_nan=False)
+    print(f"Saved multi-window repeated-measures & LMM audit -> {out_p}")
 
 
 if __name__ == "__main__":
