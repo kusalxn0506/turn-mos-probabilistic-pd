@@ -1144,9 +1144,12 @@ def reconstruct_world_cv_kalman_causal(
     q12 = (sigma_acc ** 2) * (dt ** 3) / 2.0
     q22 = (sigma_acc ** 2) * (dt ** 2)
     r_base = sigma_meas ** 2
+    if use_tier2_gate and coast_tau is None:
+        coast_tau = 0.14
     decay = float(np.exp(-dt / coast_tau)) if coast_tau is not None else 1.0
     jump_floor = max(0.045, 1.8 * dt, 3.5 * sigma_meas)
-    reacq_unlock_min = max(int(round(0.045 * fps)), 3)
+    reacq_unlock_min = max(int(round(0.045 * fps)), 2)
+    div_reset_min = max(int(round(0.25 * fps)), 6)
     reacq_len = max(int(0.06 * fps), 3)
     stance_cap = max(int(round(3.0 * fps)), 30)
 
@@ -1172,8 +1175,10 @@ def reconstruct_world_cv_kalman_causal(
     bone_n = {jc: 1 for jc in leg_order}
     occ_streak = {jc: 0 for jc in leg_order}
     reacq_streak = {jc: 0 for jc in leg_order}
+    div_streak = {jc: 0 for jc in leg_order}
     reacq_step = {jc: 999 for jc in leg_order}
     prev_reacq_obs = {jc: joints_obs[0, jc].copy() for jc in leg_order}
+    prev_div_obs = {jc: joints_obs[0, jc].copy() for jc in leg_order}
 
     stance_sorted: list[float] = []
     stance_ring: list[float] = []
@@ -1213,12 +1218,17 @@ def reconstruct_world_cv_kalman_causal(
             c_clip = min(max(c_t, 0.0), 1.0)
             z_t = joints_obs[t, jc]
             tier1_fail = c_t < conf_thresh
-            obs_b = float(np.linalg.norm(z_t - pos[jp]))
+            # Check anatomical bone length against observed parent when available (prevents drifted-parent lockout)
+            par_ref = joints_obs[t, jp] if float(conf_matrix[t, jp]) >= conf_thresh else pos[jp]
+            obs_b = float(np.linalg.norm(z_t - par_ref))
             berr = abs(obs_b - bone_len[jc]) / max(bone_len[jc], 0.05)
 
             inn_j = z_t - pos[jc]
             r_dyn = r_base * float(np.exp(4.0 * (1.0 - c_clip))) if use_tier2_gate else r_base
 
+            track_reset = False
+            reset_vel = None
+            reset_bone = False
             if use_tier2_gate:
                 s_gate = n11[jc] + r_dyn
                 d_maha_sq = float(np.sum((inn_j * inn_j) / s_gate))
@@ -1231,10 +1241,10 @@ def reconstruct_world_cv_kalman_causal(
                     or (cdist_pred < 0.095 and cdist_pred < d_self)
                     or (cdist_obs < 0.095 and (c_t < 0.85 or occ_streak[jc] > 0 or d_maha_sq > 9.0))
                 )
-                parent_ok = not gated_leg.get(jp, False)
+                # Fast re-acquisition unlock on high-confidence anatomically valid frames (~45 ms)
+                step_reacq = float(np.linalg.norm(z_t - prev_reacq_obs[jc]))
                 if (
                     occ_streak[jc] > 0
-                    and parent_ok
                     and (c_t >= 0.85)
                     and (not tier1_fail)
                     and (not tier2_fail)
@@ -1242,28 +1252,49 @@ def reconstruct_world_cv_kalman_causal(
                     and (cdist_pred > 0.095)
                     and (berr < 0.22)
                 ):
-                    step_jump = float(np.linalg.norm(z_t - prev_reacq_obs[jc]))
-                    if reacq_streak[jc] == 0 or step_jump >= (0.08 + 3.0 * sigma_meas):
+                    if reacq_streak[jc] == 0 or step_reacq >= (0.08 + 3.0 * sigma_meas):
                         reacq_streak[jc] = 1
                     else:
                         reacq_streak[jc] += 1
+                        reset_vel = np.clip((z_t - prev_reacq_obs[jc]) / dt, -2.5, 2.5)
                     prev_reacq_obs[jc] = z_t.copy()
                 else:
                     reacq_streak[jc] = 0
+
+                # Standard divergence track-reset timeout: prevents permanent lockout under noisy detectors
+                # or frame-0 bone bias when >=0.25 s of steady, non-swapped detections (c >= 0.50) persist.
+                step_div = float(np.linalg.norm(z_t - prev_div_obs[jc]))
+                if occ_streak[jc] > 0 and (c_t >= max(conf_thresh, 0.50)) and (cdist_obs >= 0.11):
+                    if div_streak[jc] == 0 or step_div >= (0.10 + 4.0 * sigma_meas):
+                        div_streak[jc] = 1
+                    else:
+                        div_streak[jc] += 1
+                        if reset_vel is None:
+                            reset_vel = np.clip((z_t - prev_div_obs[jc]) / dt, -2.5, 2.5)
+                    prev_div_obs[jc] = z_t.copy()
+                else:
+                    div_streak[jc] = 0
 
                 reacq_unlock = (
                     (occ_streak[jc] > 0)
                     and (reacq_streak[jc] >= reacq_unlock_min)
                     and (c_t >= 0.85)
                     and (not tier2_fail)
-                    and parent_ok
                 )
+                div_unlock = (occ_streak[jc] > 0) and (div_streak[jc] >= div_reset_min)
+
                 jump_fail = (d_maha_sq > 30.0) and (d_self > jump_floor)
-                if occ_streak[jc] > 0 or (not parent_ok) or c_t < 0.85:
-                    maha_fail = (d_maha_sq > maha_gate_chi2) and (not reacq_unlock)
+                if occ_streak[jc] > 0 or c_t < 0.85:
+                    maha_fail = (d_maha_sq > maha_gate_chi2) and (not reacq_unlock) and (not div_unlock)
                 else:
                     maha_fail = jump_fail
-                is_gated = tier1_fail or tier2_fail or maha_fail
+                if div_unlock:
+                    is_gated = False
+                    track_reset = True
+                    reset_bone = True
+                else:
+                    is_gated = tier1_fail or tier2_fail or maha_fail
+                    track_reset = reacq_unlock and (d_maha_sq > maha_gate_chi2)
             else:
                 is_gated = tier1_fail
 
@@ -1281,23 +1312,34 @@ def reconstruct_world_cv_kalman_causal(
                     reacq_step[jc] = 0
                     occ_streak[jc] = 0
                     reacq_streak[jc] = 0
-                if c_t >= 0.85 and float(conf_matrix[t, jp]) >= 0.85 and berr < 0.15:
+                    div_streak[jc] = 0
+                if reset_bone and obs_b >= 0.05:
+                    bone_len[jc] = 0.5 * bone_len[jc] + 0.5 * obs_b
+                elif c_t >= 0.85 and float(conf_matrix[t, jp]) >= 0.85 and berr < 0.15:
                     bone_n[jc] += 1
                     ab = max(1.0 / bone_n[jc], 0.02)
                     bone_len[jc] = (1.0 - ab) * bone_len[jc] + ab * obs_b
-                if use_tier2_gate and reacq_step[jc] < reacq_len:
-                    r_eff = r_dyn * (1.0 + 2.5 * float(np.exp(-0.75 * reacq_step[jc])))
-                    reacq_step[jc] += 1
+                if track_reset:
+                    # Standard Kalman track reset onto valid re-acquired observation
+                    pos[jc] = z_t.copy()
+                    vel[jc] = reset_vel if reset_vel is not None else (vel[jc] * 0.25)
+                    p11[jc] = r_dyn
+                    p12[jc] = 0.0
+                    p22[jc] = 0.25
                 else:
-                    r_eff = r_dyn
-                s_j = n11[jc] + r_eff
-                k1_j = n11[jc] / s_j
-                k2_j = n12[jc] / s_j
-                pos[jc] += k1_j * inn_j
-                vel[jc] += k2_j * inn_j
-                p11[jc] = (1.0 - k1_j) * n11[jc]
-                p12[jc] = (1.0 - k1_j) * n12[jc]
-                p22[jc] = np.maximum(n22[jc] - k2_j * n12[jc], 1e-9)
+                    if use_tier2_gate and reacq_step[jc] < reacq_len:
+                        r_eff = r_dyn * (1.0 + 2.5 * float(np.exp(-0.75 * reacq_step[jc])))
+                        reacq_step[jc] += 1
+                    else:
+                        r_eff = r_dyn
+                    s_j = n11[jc] + r_eff
+                    k1_j = n11[jc] / s_j
+                    k2_j = n12[jc] / s_j
+                    pos[jc] += k1_j * inn_j
+                    vel[jc] += k2_j * inn_j
+                    p11[jc] = (1.0 - k1_j) * n11[jc]
+                    p12[jc] = (1.0 - k1_j) * n12[jc]
+                    p22[jc] = np.maximum(n22[jc] - k2_j * n12[jc], 1e-9)
 
         rec_pos[t] = pos
         rec_vel[t] = vel
