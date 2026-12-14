@@ -314,6 +314,41 @@ class TestTurnIMMCorePipeline(unittest.TestCase):
                 gcv_err_cm = float(np.linalg.norm(gcv["rec_pos"][:, J_L_FOOT] - joints[:, J_L_FOOT], axis=-1).max() * 100.0)
                 self.assertLess(gcv_err_cm, 0.8)
 
+    def test_noisy_crossover_ar1_and_maha_gcv_track_reset(self):
+        """Verify 1 mm white & 3.5 mm AR(1) crossovers stay ungated, and Maha-Gated CV resets after occlusion."""
+        fps, T = 100.0, 400
+        legs = [J_L_KNEE, J_L_ANKLE, J_L_FOOT, J_R_KNEE, J_R_ANKLE, J_R_FOOT]
+        base = make_synthetic_180_turn(fps=fps, duration_s=3.2)[0]
+        t = np.arange(T) / fps
+        bump = np.sin(np.pi * np.clip(t - 1.5, 0.0, 1.0)) ** 2
+        j_cross = np.repeat(base[None], T, axis=0)
+        for j, w in ((J_L_KNEE, 0.6), (J_L_ANKLE, 1.0), (J_L_FOOT, 1.0)):
+            j_cross[:, j, 0] += w * (-0.30) * bump
+            j_cross[:, j, 2] += 0.15 * bump
+        conf = np.ones((T, 22), dtype=np.float64)
+
+        # 1) 1.0 mm white noise & 3.5 mm temporally correlated AR(1) (phi=0.90) noise on 30 cm crossover
+        rng = np.random.default_rng(77)
+        j_w1 = j_cross + rng.normal(0.0, 0.001, j_cross.shape)
+        imm_w1 = reconstruct_turn_aware_imm(j_w1, conf, fps=fps, sigma_meas=0.0035)
+        self.assertEqual(int(imm_w1["gated_mask"][:, legs].any(axis=1).sum()), 0)
+
+        e_ar1 = np.zeros_like(j_cross)
+        sd_ar1 = 0.0035 * np.sqrt(1.0 - 0.90 ** 2)
+        for k in range(1, T):
+            e_ar1[k] = 0.90 * e_ar1[k - 1] + rng.normal(0.0, sd_ar1, (22, 3))
+        imm_ar1 = reconstruct_turn_aware_imm(j_cross + e_ar1, conf, fps=fps, sigma_meas=0.0035)
+        self.assertEqual(int(imm_ar1["gated_mask"][:, legs].any(axis=1).sum()), 0)
+        self.assertLess(float(np.linalg.norm(imm_ar1["rec_pos"][:, J_L_FOOT] - j_cross[:, J_L_FOOT], axis=-1).max() * 100.0), 2.5)
+
+        # 2) Maha-Gated World CV must reset cleanly after a 0.50 s mid-pivot occlusion (no permanent lockout)
+        j_turn = make_synthetic_180_turn(fps=fps, duration_s=3.2)
+        occ = np.arange(140, 190)
+        jo, co = inject_limb_swap_and_lag(j_turn, occ, RIGHT_LEG_JOINTS, np.random.default_rng(42))
+        gcv = reconstruct_world_cv_kalman_causal(jo, co, fps=fps, sigma_meas=0.0035, use_tier2_gate=True, coast_tau=0.14)
+        post_reacq_err_cm = float(np.linalg.norm(gcv["rec_pos"][215:, J_R_FOOT] - j_turn[215:, J_R_FOOT], axis=-1).mean() * 100.0)
+        self.assertLess(post_reacq_err_cm, 2.5)
+
     def test_de_leva_12_segment_to_22_joint_mapping_exact(self):
         """12 de Leva (1996) segment CoMs must map identically to the 22 SMPL joint weights."""
         self.assertEqual(len(DE_LEVA_SEGMENTS), 12)
