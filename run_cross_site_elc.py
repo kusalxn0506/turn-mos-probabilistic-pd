@@ -245,6 +245,10 @@ def _process_elc_walk(task: tuple) -> list[dict]:
             vis_mask[:buf] = False
             vis_mask[-buf:] = False
             vis_sub = np.where(vis_mask)[0][:: (2 if stride == 1 else 1)]
+            whole_fr = np.arange(buf, len(j_ref) - buf)
+            pk_r = int(round(pk_local / stride))
+            half_3s = max(int(round(1.5 * fps)), 1)
+            turn3s_fr = np.arange(max(buf, pk_r - half_3s), min(len(j_ref) - buf, pk_r + half_3s))
 
             # 1. Offline Spline
             sp_pos, sp_vel = reconstruct_spline(j_obs, valid_swap, occ_joints, fps)
@@ -308,6 +312,8 @@ def _process_elc_walk(task: tuple) -> list[dict]:
                     "flip_occ": float(np.mean(fl[occ_fr]) * 100.0),
                     "flip_reacq": float(np.mean(fl[reacq_fr]) * 100.0),
                     "min_mos_ml_cm": float(np.percentile(rml[eval_fr], 5) * 100.0),
+                    "min_mos_ml_turn3s_cm": float(np.percentile(rml[turn3s_fr], 5) * 100.0),
+                    "min_mos_ml_whole_cm": float(np.percentile(rml[whole_fr], 5) * 100.0),
                 }
 
             rec[tag] = {
@@ -318,6 +324,8 @@ def _process_elc_walk(task: tuple) -> list[dict]:
                     "Turn-IMM": _det(imm_out["rec_pos"], imm_bio),
                 },
                 "gt_min_mos_ml_cm": float(np.percentile(ml_ref[eval_fr], 5) * 100.0),
+                "gt_min_mos_ml_turn3s_cm": float(np.percentile(ml_ref[turn3s_fr], 5) * 100.0),
+                "gt_min_mos_ml_whole_cm": float(np.percentile(ml_ref[whole_fr], 5) * 100.0),
                 "mos_ref": ml_ref.astype(np.float32),
                 "mc_med": mc_out["median"].astype(np.float32),
                 "mc_std": mc_out["std"].astype(np.float32),
@@ -349,6 +357,20 @@ def _conf_q(arr: np.ndarray, alpha: float) -> float:
     return float(np.quantile(arr, level))
 
 
+def _cluster_weighted_q(subj_arrays: list[np.ndarray], alpha: float) -> float:
+    """Equal-subject-weight cluster conformal quantile across S held-in subjects."""
+    valid = [a for a in subj_arrays if len(a) > 0]
+    n_s = len(valid)
+    vals = np.concatenate(valid)
+    wts = np.concatenate([np.full(len(a), 1.0 / (n_s * len(a)), dtype=np.float64) for a in valid])
+    order = np.argsort(vals)
+    vals_s = vals[order]
+    cdf = np.cumsum(wts[order])
+    level = 1.0 - alpha
+    idx = int(np.searchsorted(cdf, level, side="left"))
+    return float(vals_s[min(idx, len(vals_s) - 1)])
+
+
 def evaluate_elc_calibration(records: list[dict], tag: str, zeroshot_mults: tuple[float, float, float, float]) -> dict:
     subjects = sorted({r["subj_id"] for r in records})
     subj_c = {s: [] for s in subjects}
@@ -371,10 +393,17 @@ def evaluate_elc_calibration(records: list[dict], tag: str, zeroshot_mults: tupl
     subj_d_cat = {s: (np.concatenate(v) if v else np.array([], dtype=np.float64)) for s, v in subj_d.items()}
 
     loso_mults = {}
+    loso_cw_mults = {}
     for s_hold in subjects:
-        sc_c = np.concatenate([v for s, v in subj_c_cat.items() if s != s_hold and len(v) > 0])
-        sc_d = np.concatenate([v for s, v in subj_d_cat.items() if s != s_hold and len(v) > 0])
+        sc_c_list = [v for s, v in subj_c_cat.items() if s != s_hold and len(v) > 0]
+        sc_d_list = [v for s, v in subj_d_cat.items() if s != s_hold and len(v) > 0]
+        sc_c = np.concatenate(sc_c_list)
+        sc_d = np.concatenate(sc_d_list)
         loso_mults[s_hold] = (_conf_q(sc_c, 0.10), _conf_q(sc_c, 0.05), _conf_q(sc_d, 0.10), _conf_q(sc_d, 0.05))
+        loso_cw_mults[s_hold] = (
+            _cluster_weighted_q(sc_c_list, 0.10), _cluster_weighted_q(sc_c_list, 0.05),
+            _cluster_weighted_q(sc_d_list, 0.10), _cluster_weighted_q(sc_d_list, 0.05),
+        )
 
     agg = {
         reg: {
@@ -384,6 +413,7 @@ def evaluate_elc_calibration(records: list[dict], tag: str, zeroshot_mults: tupl
                 "lo90_raw", "hi90_raw", "lo95_raw", "hi95_raw", "p_u_raw", "crps_raw",
                 "lo90_zs", "hi90_zs", "lo95_zs", "hi95_zs", "p_u_zs", "crps_zs",
                 "lo90_loso", "hi90_loso", "lo95_loso", "hi95_loso", "p_u_loso", "crps_loso",
+                "lo90_cw", "hi90_cw", "lo95_cw", "hi95_cw", "p_u_cw", "crps_cw",
             )
         }
         for reg in ("vis", "eval", "occ")
@@ -393,6 +423,7 @@ def evaluate_elc_calibration(records: list[dict], tag: str, zeroshot_mults: tupl
         d = r[tag]
         m_zs = zeroshot_mults
         m_lo = loso_mults[r["subj_id"]]
+        m_cw = loso_cw_mults[r["subj_id"]]
 
         for reg, idx_key, samp_key in (("vis", "vis_sub", "samples_vis"), ("eval", "eval_fr", "samples_eval")):
             idx = d[idx_key]
@@ -407,7 +438,6 @@ def evaluate_elc_calibration(records: list[dict], tag: str, zeroshot_mults: tupl
                 q90_c, q95_c, q90_d, q95_d = mults
                 k90 = np.where(dm, q90_d, q90_c)
                 k95 = np.where(dm, q95_d, q95_c)
-                # Unclamped scale factor keeps visible & occluded calibrated probabilities consistent with intervals
                 sp_m = k90 / 1.64485
                 s_cal = med[:, None] + sp_m[:, None] * (samps - med[:, None])
                 return (
@@ -419,6 +449,7 @@ def evaluate_elc_calibration(records: list[dict], tag: str, zeroshot_mults: tupl
 
             zs_vals = _apply(m_zs)
             lo_vals = _apply(m_lo)
+            cw_vals = _apply(m_cw)
 
             entry = {
                 "y": y, "med": med, "cv": cv,
@@ -437,6 +468,9 @@ def evaluate_elc_calibration(records: list[dict], tag: str, zeroshot_mults: tupl
                 "lo90_loso": lo_vals[0], "hi90_loso": lo_vals[1],
                 "lo95_loso": lo_vals[2], "hi95_loso": lo_vals[3],
                 "p_u_loso": lo_vals[4], "crps_loso": lo_vals[5],
+                "lo90_cw": cw_vals[0], "hi90_cw": cw_vals[1],
+                "lo95_cw": cw_vals[2], "hi95_cw": cw_vals[3],
+                "p_u_cw": cw_vals[4], "crps_cw": cw_vals[5],
             }
             for k, v in entry.items():
                 agg[reg][k].append(v)
@@ -482,10 +516,16 @@ def summarize_mode(data: dict, mode_suf: str, mask: np.ndarray | None = None) ->
 
     raw_flip_rate = float(np.mean(imm_flip))
     flip_auprc = float(compute_pr_auc(imm_flip, u_sc))
-    flip_auprc_lift = float(flip_auprc / raw_flip_rate) if (raw_flip_rate > 0.0 and not np.isnan(flip_auprc)) else float("nan")
+    flip_auprc_lift = float(flip_auprc / raw_flip_rate) if (raw_flip_rate > 0.0 and not np.isnan(flip_auprc)) else None
+    p_bar = float(np.mean(y_u))
+    brier_mc = float(np.mean((p_u - y_u) ** 2))
+    brier_clim = float(p_bar * (1.0 - p_bar))
+    bss = float(1.0 - brier_mc / brier_clim) if brier_clim > 1e-12 else None
+    unstable_auprc = float(compute_pr_auc(y_u > 0.5, p_u))
 
     return {
         "n_frames": int(len(y)),
+        "neg_base_rate": float(p_bar * 100.0),
         "picp90": float(np.mean(in90) * 100.0),
         "picp95": float(np.mean((y >= lo95) & (y <= hi95)) * 100.0),
         "subj_picp90_mean": float(np.mean(subj_covs)),
@@ -495,10 +535,13 @@ def summarize_mode(data: dict, mode_suf: str, mask: np.ndarray | None = None) ->
         "mpiw95": float(np.mean(hi95 - lo95) * 100.0),
         "crps_cm": float(np.mean(crps) * 100.0),
         "brier_cv": float(np.mean(cv_flip)),
-        "brier_mc": float(np.mean((p_u - y_u) ** 2)),
+        "brier_mc": brier_mc,
+        "brier_clim": brier_clim,
+        "brier_skill_score": bss,
         "ece": float(ece),
+        "unstable_auprc": None if np.isnan(unstable_auprc) else unstable_auprc,
         "flip_auroc": float(compute_roc_auc(imm_flip, u_sc)),
-        "flip_auprc": flip_auprc,
+        "flip_auprc": None if np.isnan(flip_auprc) else flip_auprc,
         "flip_auprc_lift": flip_auprc_lift,
         "raw_flip": float(raw_flip_rate * 100.0),
         "safe_flip": safe_flip,
@@ -688,15 +731,18 @@ def main():
             ("In-Site E-LC LOSO (Visible)", "vis", "loso"),
             ("In-Site E-LC LOSO (Occ+Reacq)", "eval", "loso"),
             ("In-Site E-LC LOSO (Occ Only)", "occ", "loso"),
+            ("In-Site Cluster-Weighted LOSO (Visible)", "vis", "cw"),
+            ("In-Site Cluster-Weighted LOSO (Occ+Reacq)", "eval", "cw"),
         ):
             s = summarize_mode(agg[reg_k], m_suf)
             prob_sum[row_lbl] = s
+            bss_str = f"{s['brier_skill_score']:+.2f}" if s["brier_skill_score"] is not None else " n/a"
             print(
-                f"{row_lbl:<33} | {s['picp90']:5.1f}/{s['picp95']:5.1f}% | "
+                f"{row_lbl:<41} | {s['picp90']:5.1f}/{s['picp95']:5.1f}% | "
                 f"S90={s['subj_picp90_mean']:4.1f}({s['subj_picp90_std']:4.1f}) | "
                 f"{s['mpiw90']:4.1f}/{s['mpiw95']:4.1f}cm | CRPS={s['crps_cm']:4.2f} | "
-                f"Br {s['brier_cv']:.4f}->{s['brier_mc']:.4f} | ECE={s['ece']:.3f} | "
-                f"ROC/PR={s['flip_auroc']:.3f}/{s['flip_auprc']:.3f} | {s['raw_flip']:4.2f}%->{s['safe_flip']:4.2f}% ({s['flag_rate']:4.1f}%)"
+                f"Br {s['brier_cv']:.4f}->{s['brier_mc']:.4f} | ECE={s['ece']:.3f} (neg={s['neg_base_rate']:4.2f}%, BSS={bss_str}) | "
+                f"ROC/PR={s['flip_auroc']:.3f}/{(s['flip_auprc'] or 0.0):.3f} | {s['raw_flip']:4.2f}%->{s['safe_flip']:4.2f}% ({s['flag_rate']:4.1f}%)"
             )
 
         for ph in sorted(pheno_counts.keys()):
@@ -744,7 +790,7 @@ def main():
     b1 = ax1.bar(x - 1.5 * w, sp_vals, w, color="#1f77b4", alpha=0.85, label="Offline Spline")
     b2 = ax1.bar(x - 0.5 * w, cv_vals, w, color="#ff7f0e", alpha=0.85, label="World CV-Kalman")
     b3 = ax1.bar(x + 0.5 * w, gc_vals, w, color="#9467bd", alpha=0.85, label="Gated+Damped World CV")
-    b4 = ax1.bar(x + 1.5 * w, im_vals, w, color="#2ca02c", alpha=0.90, label="Proposed Turn-IMM (Frozen)")
+    b4 = ax1.bar(x + 1.5 * w, im_vals, w, color="#2ca02c", alpha=0.90, label="Proposed Turn-IMM (External)")
     for bars in (b1, b2, b3, b4):
         for bar in bars:
             h = bar.get_height()
