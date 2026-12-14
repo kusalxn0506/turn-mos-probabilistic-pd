@@ -379,7 +379,7 @@ class TurnIMMOnlineTracker:
         # Causal online floor_y (bounded sorted list of stance foot heights) & l_pend accumulator
         self._stance_heights_sorted: list[float] = []
         self._stance_ring: list[float] = []
-        self._stance_cap = 300
+        self._stance_cap = max(int(round(3.0 * self.fps)), 30)
         self._com_h_sum = 0.0
 
     def _init_first_frame(self, joints_t: np.ndarray, conf_t: np.ndarray) -> dict:
@@ -773,18 +773,27 @@ class TurnIMMOnlineTracker:
                 l_dcp += float(np.sqrt(dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2]))
             l_dcp /= 3.0
             l_sl = float(sum(sgn * float(u_obs[j, 0]) for j in leg_j) / 3.0)
-            leg_stats[side_id] = (l_nis3, l_maha, l_dself, l_lat3, l_dcp, l_sl)
+            l_low_c = any(pred_cache[j][9] < 0.85 for j in leg_j)
+            l_knee_maha = float(pred_cache[leg_j[0]][6])
+            leg_stats[side_id] = (l_nis3, l_maha, l_dself, l_lat3, l_dcp, l_sl, l_low_c, l_knee_maha)
 
         lat_floor = max(self.lat_drift_min, 2.0 * self.sigma_meas)
         leg_swap_trigger = {"L": False, "R": False}
         leg_collapse_trigger = {"L": False, "R": False}
         for s_self, s_con in (("L", "R"), ("R", "L")):
-            ln_s, lm_s, lds_s, llat_s, ldcp_s, lsl_s = leg_stats[s_self]
-            ln_c, lm_c, lds_c, _, _, lsl_c = leg_stats[s_con]
+            ln_s, lm_s, lds_s, llat_s, ldcp_s, lsl_s, llow_s, lkm_s = leg_stats[s_self]
+            ln_c, lm_c, lds_c, _, _, lsl_c, _, _ = leg_stats[s_con]
             if not leg_occ_any[s_con]:
-                is_leg_worse = (lds_s > lds_c + 0.015) or (lm_s > lm_c + 4.0) or (ldcp_s < lds_s) or (lsl_s < lsl_c - 0.05)
-                if self.use_tier2 and (leg_dcon_obs < 0.140) and is_leg_worse and (lds_s > 0.020 or lm_s > 6.0 or lsl_s < 0.01):
-                    leg_collapse_trigger[s_self] = True
+                is_leg_worse_kin = (lds_s > lds_c + 0.015) or (lm_s > lm_c + 4.0) or (ldcp_s < lds_s)
+                is_leg_anom = (lds_s > 0.020) or (lm_s > 6.0) or (ldcp_s < lds_s)
+                if self.use_tier2 and (leg_dcon_obs < 0.140):
+                    if leg_occ_any[s_self] or llow_s:
+                        # Already coasting or low-confidence: prevent re-locking onto contralateral leg
+                        if is_leg_worse_kin or (lsl_s < lsl_c - 0.05):
+                            leg_collapse_trigger[s_self] = True
+                    elif is_leg_worse_kin and is_leg_anom:
+                        # Clean tracked high-confidence leg: require genuine kinematic innovation anomaly
+                        leg_collapse_trigger[s_self] = True
                 if (
                     self.use_maha
                     and (ln_s > self.leg_nis_th)
@@ -793,6 +802,7 @@ class TurnIMMOnlineTracker:
                     and (leg_dcon_shrink > 0.006)
                     and (lm_s > lm_c + 2.5)
                     and (lds_s > lds_c + 0.004)
+                    and ((leg_dcon_obs < 0.28) or (lkm_s > 2.5))
                     and (yaw_noise_excess == 0.0)
                 ):
                     leg_swap_trigger[s_self] = True
@@ -832,17 +842,13 @@ class TurnIMMOnlineTracker:
             if self.use_tier2:
                 con_j_occ = (st_con["occ_streak"] > 0) or (c_con < 0.85)
                 is_not_clean_self = (d_self > 0.025) or (d_maha_sq > 9.0) or (c_t < 0.85)
-                if not con_j_occ:
-                    is_worse_than_con = (d_self > d_self_con + 0.020) or (d_maha_sq > d_maha_con + 4.0) or (side_lat < side_lat_con - 0.05)
-                else:
-                    is_worse_than_con = (d_self > d_self_con + 0.025) and (side_lat < -0.02)
+                is_worse_kin = (d_self > d_self_con + 0.020) or (d_maha_sq > d_maha_con + 4.0) or (d_con_pred < d_self)
                 bone_fail = bone_rel_err > self.bone_tol_rel
                 contra_pred_fail = (d_con_pred < self.contra_min_dist) and (d_con_pred < d_self)
-                contra_obs_fail = (d_con_obs < self.contra_min_dist) and ((c_t < 0.85) or (is_worse_than_con and is_not_clean_self))
-                medial_fail = (side_lat < -0.015) and (
-                    (c_t < 0.85)
-                    or (is_not_clean_self and (d_con_obs < 0.13 or d_con_pred < 0.13 or side_lat < -0.065) and ((not con_j_occ) or side_lat < -0.065))
-                )
+                swap_evidence = (c_t < 0.85) or ((not con_j_occ) and ((st["occ_streak"] > 0) or (is_not_clean_self and is_worse_kin)))
+                contra_obs_fail = (d_con_obs < self.contra_min_dist) and swap_evidence
+                medial_near_contra = (c_t < 0.85) or (d_con_obs < 0.13) or (d_con_pred < 0.13) or (side_lat < -0.065)
+                medial_fail = (side_lat < -0.015) and swap_evidence and medial_near_contra
                 tier2_fail = bone_fail or contra_pred_fail or contra_obs_fail or medial_fail or leg_collapse_trigger[s_self]
             else:
                 tier2_fail = False
@@ -859,11 +865,11 @@ class TurnIMMOnlineTracker:
                     and (not tier1_fail)
                     and (not tier2_fail)
                     and (not leg_swap_trigger[s_self])
-                    and (leg_dcon_obs > 0.155)
-                    and (d_con_obs > 0.130)
-                    and (d_con_pred > self.contra_min_dist + 0.015)
-                    and (bone_rel_err < 0.18)
-                    and (side_lat > -0.005)
+                    and (leg_dcon_obs > 0.140)
+                    and (d_con_obs > self.contra_min_dist)
+                    and (d_con_pred > self.contra_min_dist)
+                    and (bone_rel_err < self.bone_tol_rel)
+                    and (side_lat > -0.015)
                 ):
                     dj = z_t - st["prev_reacq_obs"]
                     step_jump = float(np.sqrt(dj[0] * dj[0] + dj[1] * dj[1] + dj[2] * dj[2]))
@@ -892,16 +898,8 @@ class TurnIMMOnlineTracker:
                     maha_fail = (d_maha_sq > self.maha_gate_chi2) and (not reacq_unlock)
                     smooth_entry = False
                 else:
-                    single_medial_fail = (
-                        (nis3 > 32.0)
-                        and (d_maha_sq > 8.0)
-                        and (lat_drift3 > max(0.024, 2.5 * self.sigma_meas))
-                        and (leg_dcon_shrink > 0.006)
-                        and (yaw_noise_excess == 0.0)
-                        and (not leg_occ_any[s_con])
-                    )
-                    maha_fail = jump_fail or leg_swap_trigger[s_self] or single_medial_fail
-                    smooth_entry = (leg_swap_trigger[s_self] or single_medial_fail) and (not jump_fail)
+                    maha_fail = jump_fail or leg_swap_trigger[s_self]
+                    smooth_entry = leg_swap_trigger[s_self] and (not jump_fail)
             else:
                 maha_fail = False
                 jump_fail = False
@@ -1129,13 +1127,16 @@ def reconstruct_world_cv_kalman_causal(
     conf_thresh: float = 0.35,
     use_tier2_gate: bool = False,
     coast_tau: float | None = None,
+    maha_gate_chi2: float = 13.82,
 ) -> dict:
     """
     100% strictly causal World-Frame CV-Kalman across all 22 SMPL joints (zero filtfilt,
     zero future peeking). Supports two fair baselines:
       - use_tier2_gate=False, coast_tau=None: Standard Causal World-Frame CV-Kalman
       - use_tier2_gate=True,  coast_tau=0.14: Strong Gated + Damped World-Frame CV-Kalman
-        (isolates the exact contribution of the pelvis-centered rotating frame + transport vel!)
+        with 3D Mahalanobis innovation gating (chi2=13.82), bone-length & contralateral
+        gating, sustained re-acquisition unlock/ramp, and exponential coast damping
+        (isolates the contribution of the pelvis-centered rotating frame + Turn-IMM!).
     """
     T = len(joints_obs)
     dt = 1.0 / fps
@@ -1144,6 +1145,10 @@ def reconstruct_world_cv_kalman_causal(
     q22 = (sigma_acc ** 2) * (dt ** 2)
     r_base = sigma_meas ** 2
     decay = float(np.exp(-dt / coast_tau)) if coast_tau is not None else 1.0
+    jump_floor = max(0.045, 1.8 * dt, 3.5 * sigma_meas)
+    reacq_unlock_min = max(int(round(0.045 * fps)), 3)
+    reacq_len = max(int(0.06 * fps), 3)
+    stance_cap = max(int(round(3.0 * fps)), 30)
 
     parent_map = {jp_c[1]: jp_c[0] for jp_c in (LEFT_CHAIN + RIGHT_CHAIN)}
     leg_order = [J_L_KNEE, J_R_KNEE, J_L_ANKLE, J_R_ANKLE, J_L_FOOT, J_R_FOOT]
@@ -1165,6 +1170,10 @@ def reconstruct_world_cv_kalman_causal(
         for jc in leg_order
     }
     bone_n = {jc: 1 for jc in leg_order}
+    occ_streak = {jc: 0 for jc in leg_order}
+    reacq_streak = {jc: 0 for jc in leg_order}
+    reacq_step = {jc: 999 for jc in leg_order}
+    prev_reacq_obs = {jc: joints_obs[0, jc].copy() for jc in leg_order}
 
     stance_sorted: list[float] = []
     stance_ring: list[float] = []
@@ -1197,20 +1206,70 @@ def reconstruct_world_cv_kalman_causal(
 
         # Update or coast the 6 leg joints (parent -> child order)
         gated_foot = {J_L_FOOT: False, J_R_FOOT: False}
+        gated_leg = {jc: False for jc in leg_order}
         for jc in leg_order:
             jp = parent_map[jc]
             c_t = float(conf_matrix[t, jc])
+            c_clip = min(max(c_t, 0.0), 1.0)
             z_t = joints_obs[t, jc]
-            is_gated = c_t < conf_thresh
+            tier1_fail = c_t < conf_thresh
             obs_b = float(np.linalg.norm(z_t - pos[jp]))
             berr = abs(obs_b - bone_len[jc]) / max(bone_len[jc], 0.05)
 
-            if use_tier2_gate and (not is_gated):
-                cdist = float(np.linalg.norm(z_t - joints_obs[t, CONTRALATERAL_PAIR[jc]]))
-                if (berr > 0.22) or (c_t < 0.85 and cdist < 0.095):
-                    is_gated = True
+            inn_j = z_t - pos[jc]
+            r_dyn = r_base * float(np.exp(4.0 * (1.0 - c_clip))) if use_tier2_gate else r_base
+
+            if use_tier2_gate:
+                s_gate = n11[jc] + r_dyn
+                d_maha_sq = float(np.sum((inn_j * inn_j) / s_gate))
+                d_self = float(np.linalg.norm(inn_j))
+                j_con = CONTRALATERAL_PAIR[jc]
+                cdist_obs = float(np.linalg.norm(z_t - joints_obs[t, j_con]))
+                cdist_pred = float(np.linalg.norm(z_t - pos[j_con]))
+                tier2_fail = (
+                    (berr > 0.22)
+                    or (cdist_pred < 0.095 and cdist_pred < d_self)
+                    or (cdist_obs < 0.095 and (c_t < 0.85 or occ_streak[jc] > 0 or d_maha_sq > 9.0))
+                )
+                parent_ok = not gated_leg.get(jp, False)
+                if (
+                    occ_streak[jc] > 0
+                    and parent_ok
+                    and (c_t >= 0.85)
+                    and (not tier1_fail)
+                    and (not tier2_fail)
+                    and (cdist_obs > 0.095)
+                    and (cdist_pred > 0.095)
+                    and (berr < 0.22)
+                ):
+                    step_jump = float(np.linalg.norm(z_t - prev_reacq_obs[jc]))
+                    if reacq_streak[jc] == 0 or step_jump >= (0.08 + 3.0 * sigma_meas):
+                        reacq_streak[jc] = 1
+                    else:
+                        reacq_streak[jc] += 1
+                    prev_reacq_obs[jc] = z_t.copy()
+                else:
+                    reacq_streak[jc] = 0
+
+                reacq_unlock = (
+                    (occ_streak[jc] > 0)
+                    and (reacq_streak[jc] >= reacq_unlock_min)
+                    and (c_t >= 0.85)
+                    and (not tier2_fail)
+                    and parent_ok
+                )
+                jump_fail = (d_maha_sq > 30.0) and (d_self > jump_floor)
+                if occ_streak[jc] > 0 or (not parent_ok) or c_t < 0.85:
+                    maha_fail = (d_maha_sq > maha_gate_chi2) and (not reacq_unlock)
+                else:
+                    maha_fail = jump_fail
+                is_gated = tier1_fail or tier2_fail or maha_fail
+            else:
+                is_gated = tier1_fail
 
             if is_gated:
+                gated_leg[jc] = True
+                occ_streak[jc] += 1
                 if jc in gated_foot:
                     gated_foot[jc] = True
                 vel[jc] *= decay
@@ -1218,12 +1277,20 @@ def reconstruct_world_cv_kalman_causal(
                 p12[jc] = np.clip(n12[jc] * decay, -1.0, 1.0)
                 p22[jc] = np.minimum(n22[jc] * (decay ** 2), 1.0)
             else:
+                if occ_streak[jc] > 0:
+                    reacq_step[jc] = 0
+                    occ_streak[jc] = 0
+                    reacq_streak[jc] = 0
                 if c_t >= 0.85 and float(conf_matrix[t, jp]) >= 0.85 and berr < 0.15:
                     bone_n[jc] += 1
                     ab = max(1.0 / bone_n[jc], 0.02)
                     bone_len[jc] = (1.0 - ab) * bone_len[jc] + ab * obs_b
-                inn_j = z_t - pos[jc]
-                s_j = n11[jc] + r_base
+                if use_tier2_gate and reacq_step[jc] < reacq_len:
+                    r_eff = r_dyn * (1.0 + 2.5 * float(np.exp(-0.75 * reacq_step[jc])))
+                    reacq_step[jc] += 1
+                else:
+                    r_eff = r_dyn
+                s_j = n11[jc] + r_eff
                 k1_j = n11[jc] / s_j
                 k2_j = n12[jc] / s_j
                 pos[jc] += k1_j * inn_j
@@ -1248,7 +1315,7 @@ def reconstruct_world_cv_kalman_causal(
         if h_f is not None:
             bisect.insort(stance_sorted, h_f)
             stance_ring.append(h_f)
-            if len(stance_ring) > 300:
+            if len(stance_ring) > stance_cap:
                 old = stance_ring.pop(0)
                 idx_o = bisect.bisect_left(stance_sorted, old)
                 if idx_o < len(stance_sorted):
