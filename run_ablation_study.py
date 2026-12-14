@@ -18,6 +18,7 @@ os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
+import hashlib
 import json
 import pickle
 import time
@@ -30,10 +31,19 @@ import numpy as np
 
 from src.kinematics import (
     DE_LEVA_JOINT_WEIGHTS,
+    J_HEAD,
+    J_L_ANKLE,
+    J_L_FOOT,
+    J_L_KNEE,
+    J_PELVIS,
+    J_R_ANKLE,
+    J_R_FOOT,
+    J_R_KNEE,
     load_smpl_skeleton,
     smpl_forward_kinematics,
     compute_biomechanics,
     compute_hof_mos_ml,
+    compute_pelvis_heading,
     lowpass_butterworth,
 )
 from src.imm_filter import (
@@ -262,6 +272,57 @@ def _worker(task: tuple) -> dict | None:
     )
     comb_ovc_yaw_res, _ = _run_four_methods(obs_comb, conf_ovc, joints, bio_ref, occ_50, reacq_50, oj_outer, fps, SIGMA_MEAS_CLEAN)
 
+    # ---------------------------------------------------------------
+    # PART L: Clean-Turn Zero-Corruption False-Positive Gate Audit
+    # ---------------------------------------------------------------
+    conf_clean = np.ones((len(joints), 22), dtype=np.float64)
+    imm_clean = reconstruct_turn_aware_imm(joints, conf_clean, fps=fps, sigma_meas=SIGMA_MEAS_CLEAN)
+    imm_clean_bio = compute_biomechanics(
+        imm_clean["rec_pos"], fps, joints_vel=imm_clean["rec_vel"],
+        floor_y_ref=imm_clean["floor_y_causal"], l_pend_ref=imm_clean["l_pend_causal"],
+        heading_xz_ref=imm_clean["pelvis"]["heading_xz"], compute_convex_mos=False,
+    )
+    yaw_c = bio_ref["yaw"]
+    cy, sy = np.cos(yaw_c), np.sin(yaw_c)
+    pel_xz = joints[:, J_PELVIS, [0, 2]]
+    lf_x = (joints[:, J_L_FOOT, 0] - pel_xz[:, 0]) * cy - (joints[:, J_L_FOOT, 2] - pel_xz[:, 1]) * sy
+    rf_x = (joints[:, J_R_FOOT, 0] - pel_xz[:, 0]) * cy - (joints[:, J_R_FOOT, 2] - pel_xz[:, 1]) * sy
+    cross_m = (lf_x < -0.015) | (rf_x > 0.015)
+    narrow_m = (
+        (np.linalg.norm(joints[:, J_L_FOOT] - joints[:, J_R_FOOT], axis=-1) < 0.14)
+        | (np.linalg.norm(joints[:, J_L_ANKLE] - joints[:, J_R_ANKLE], axis=-1) < 0.14)
+    )
+    legs_all = LEFT_LEG_JOINTS + RIGHT_LEG_JOINTS
+    g_any = imm_clean["gated_mask"][:, legs_all].any(axis=1)
+    buf_c = max(int(0.25 * fps), 4)
+    sl_c = slice(buf_c, len(joints) - buf_c)
+    clean_fp = {
+        "n_frames": int(len(joints) - 2 * buf_c),
+        "n_gated": int(g_any[sl_c].sum()),
+        "n_cross": int(cross_m[sl_c].sum()),
+        "n_gated_cross": int((g_any[sl_c] & cross_m[sl_c]).sum()),
+        "n_narrow": int(narrow_m[sl_c].sum()),
+        "n_gated_narrow": int((g_any[sl_c] & narrow_m[sl_c]).sum()),
+        "clean_mos_mae_cm": float(np.mean(np.abs(imm_clean_bio["mos_ml"][sl_c] - bio_ref["mos_ml"][sl_c])) * 100.0),
+    }
+
+    # ---------------------------------------------------------------
+    # PART M: Gate Threshold +/-20% Sensitivity Sweep (0.50 s Swap)
+    # ---------------------------------------------------------------
+    thresh_sens = {}
+    for t_name, kw in (
+        ("Nominal", {}),
+        ("Thresholds -20%", {"maha_gate_chi2": 11.06, "bone_tol_rel": 0.176, "contra_min_dist": 0.076}),
+        ("Thresholds +20%", {"maha_gate_chi2": 16.58, "bone_tol_rel": 0.264, "contra_min_dist": 0.114}),
+    ):
+        im_t = reconstruct_turn_aware_imm(obs_50, conf_50, fps=fps, sigma_meas=SIGMA_MEAS_CLEAN, **kw)
+        ib_t = compute_biomechanics(
+            im_t["rec_pos"], fps, joints_vel=im_t["rec_vel"],
+            floor_y_ref=im_t["floor_y_causal"], l_pend_ref=im_t["l_pend_causal"],
+            heading_xz_ref=im_t["pelvis"]["heading_xz"], compute_convex_mos=False,
+        )
+        thresh_sens[t_name] = _score_det(im_t["rec_pos"], ib_t, joints, bio_ref, oj_outer, occ_50, reacq_50)
+
     return {
         "idx_seed": idx_seed,
         "raw_glitch": raw_glitch,
@@ -279,10 +340,181 @@ def _worker(task: tuple) -> dict | None:
         "overconfident_plus_yaw10": comb_ovc_yaw_res,
         "raw_yaw_mae_deg": raw_yaw_mae_deg,
         "imm_yaw_mae_deg": imm_yaw_mae_deg,
+        "clean_fp": clean_fp,
+        "thresh_sens": thresh_sens,
     }
 
 
+def _elc_adv_worker(task: tuple) -> list[dict]:
+    """Reproducible E-LC 120 Hz adversarial stress + clean false-positive audit (1st walk per subject)."""
+    w_idx, subj_id, walk_id, pose, trans, fps_native, j_rest, parents = task
+    wh = int(round(3.0 * fps_native))
+    gd = int(round(3.5 * fps_native))
+    if len(pose) < 2 * gd + 10:
+        return []
+    jf = smpl_forward_kinematics(pose, trans, j_rest, parents)
+    if not bool(np.mean(jf[:, J_HEAD, 1]) > np.mean(jf[:, J_L_FOOT, 1])):
+        return []
+    wf = float(np.percentile(np.minimum(jf[:, J_L_FOOT, 1], jf[:, J_R_FOOT, 1]), 5))
+    th = jf[:, J_HEAD, 1] - jf[:, J_PELVIS, 1]
+    ph = jf[:, J_PELVIS, 1] - wf
+    com = lowpass_butterworth(np.einsum("j,tjk->tk", DE_LEVA_JOINT_WEIGHTS, jf), fps_native, 6.0)
+    spd = np.linalg.norm(np.gradient(com[:, [0, 2]], 1.0 / fps_native, axis=0), axis=-1)
+    yaw, _ = compute_pelvis_heading(jf)
+    yr = np.gradient(lowpass_butterworth(yaw, fps_native, 2.5), 1.0 / fps_native)
+    ar = np.abs(yr).copy()
+    ar[:gd] = 0.0
+    ar[-gd:] = 0.0
+
+    pks = []
+    while True:
+        pk = int(np.argmax(ar))
+        if ar[pk] < np.deg2rad(35.0):
+            break
+        s0, s1 = pk - wh, pk + wh
+        span = float(np.rad2deg(np.max(yaw[s0:s1]) - np.min(yaw[s0:s1])))
+        ev0, ev1 = pk - int(round(0.25 * fps_native)), pk + int(round(0.45 * fps_native))
+        if (
+            span >= 75.0
+            and float(np.percentile(th[s0:s1], 5)) >= 0.35
+            and float(np.percentile(ph[s0:s1], 5)) >= 0.65
+            and float(np.mean(spd[ev0:ev1])) >= 0.10
+        ):
+            pks.append(pk)
+        ar[max(0, pk - int(round(6.0 * fps_native))) : min(len(ar), pk + int(round(6.0 * fps_native)))] = 0.0
+
+    hw = int(round(0.25 * fps_native))
+    reacq_len = int(round(0.20 * fps_native))
+    out = []
+    for bi, pk in enumerate(sorted(pks)):
+        jb = jf[pk - wh : pk + wh]
+        bio_ref = compute_biomechanics(jb, fps_native, floor_y_ref=None, compute_convex_mos=False)
+        oj = LEFT_LEG_JOINTS if yr[pk] < 0 else RIGHT_LEG_JOINTS
+        occ = np.arange(wh - hw, wh + hw)
+        reacq = np.arange(wh + hw, wh + hw + reacq_len)
+        seed = 40000 + w_idx * 50 + bi
+
+        obs_std, conf_std = inject_limb_swap_and_lag(jb, occ, oj, np.random.default_rng(seed))
+        obs_ovc, conf_ovc = inject_overconfident_limb_swap(jb, occ, oj, np.random.default_rng(seed), conf_val=0.95, hard_swap=False)
+        obs_hovc, conf_hovc = inject_overconfident_limb_swap(jb, occ, oj, np.random.default_rng(seed + 85000), conf_val=0.95, hard_swap=True)
+        obs_yh, _ = inject_pelvis_yaw_ar1_jitter(obs_std, std_deg=10.0, phi=0.92, rng=np.random.default_rng(seed + 90000), whole_body=False)
+        obs_comb, _ = inject_pelvis_yaw_ar1_jitter(obs_ovc, std_deg=10.0, phi=0.92, rng=np.random.default_rng(seed + 90000), whole_body=False)
+
+        r_ovc, _ = _run_four_methods(obs_ovc, conf_ovc, jb, bio_ref, occ, reacq, oj, fps_native, SIGMA_MEAS_CLEAN)
+        r_hovc, _ = _run_four_methods(obs_hovc, conf_hovc, jb, bio_ref, occ, reacq, oj, fps_native, SIGMA_MEAS_CLEAN)
+        r_yh, _ = _run_four_methods(obs_yh, conf_std, jb, bio_ref, occ, reacq, oj, fps_native, SIGMA_MEAS_CLEAN)
+        r_comb, _ = _run_four_methods(obs_comb, conf_ovc, jb, bio_ref, occ, reacq, oj, fps_native, SIGMA_MEAS_CLEAN)
+
+        im_cl = reconstruct_turn_aware_imm(jb, np.ones((len(jb), 22), dtype=np.float64), fps=fps_native, sigma_meas=SIGMA_MEAS_CLEAN)
+        legs_all = LEFT_LEG_JOINTS + RIGHT_LEG_JOINTS
+        buf = max(int(0.25 * fps_native), 4)
+        sl = slice(buf, len(jb) - buf)
+        yaw_c = bio_ref["yaw"]
+        cy, sy = np.cos(yaw_c), np.sin(yaw_c)
+        pel_xz = jb[:, J_PELVIS, [0, 2]]
+        lf_x = (jb[:, J_L_FOOT, 0] - pel_xz[:, 0]) * cy - (jb[:, J_L_FOOT, 2] - pel_xz[:, 1]) * sy
+        rf_x = (jb[:, J_R_FOOT, 0] - pel_xz[:, 0]) * cy - (jb[:, J_R_FOOT, 2] - pel_xz[:, 1]) * sy
+        cross_m = (lf_x < -0.015) | (rf_x > 0.015)
+        narrow_m = (
+            (np.linalg.norm(jb[:, J_L_FOOT] - jb[:, J_R_FOOT], axis=-1) < 0.14)
+            | (np.linalg.norm(jb[:, J_L_ANKLE] - jb[:, J_R_ANKLE], axis=-1) < 0.14)
+        )
+        g_any = im_cl["gated_mask"][:, legs_all].any(axis=1)
+        out.append({
+            "subj_id": subj_id,
+            "overconfident_swap_95": r_ovc,
+            "hard_overconfident_swap_95": r_hovc,
+            "pelvis_yaw_10deg": r_yh,
+            "overconfident_plus_yaw10": r_comb,
+            "clean_fp": {
+                "n_frames": int(len(jb) - 2 * buf),
+                "n_gated": int(g_any[sl].sum()),
+                "n_cross": int(cross_m[sl].sum()),
+                "n_gated_cross": int((g_any[sl] & cross_m[sl]).sum()),
+                "n_narrow": int(narrow_m[sl].sum()),
+                "n_gated_narrow": int((g_any[sl] & narrow_m[sl]).sum()),
+            },
+        })
+    return out
+
+
+def _plot_figure_c(abl_summary: dict, dur_summary: dict, order: list[str], fig_c: Path) -> None:
+    """Render Figure C (Component Ablation & Duration Stress Sweep, 300 DPI)."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 5.0))
+
+    labels_short = [
+        "Full 2-Mode Turn-IMM",
+        "w/o Pelvis Turn Mode",
+        "1-Mode Limb KF",
+        "w/o Bone-Arc Coast",
+        "w/o Re-Acq Ramp",
+        "w/o Mahalanobis Gate",
+        "w/o Tier-2 Anat. Gate",
+        "w/o Anti-Swap Gate",
+        "Gated+Damped World CV",
+        "World CV-Kalman",
+    ]
+    maes = [abl_summary[k]["mos_ml_mae"] for k in order]
+    colors = ["#2ca02c"] + ["#5c9ad2"] * 6 + ["#ff7f0e", "#e377c2", "#d62728"]
+    y_pos = np.arange(len(labels_short))
+    bars = ax1.barh(y_pos, maes, color=colors, alpha=0.88)
+    ax1.set_yticks(y_pos)
+    ax1.set_yticklabels(labels_short, fontsize=8.5)
+    ax1.invert_yaxis()
+    ax1.set_xlabel(r"Turning Outer-Lateral $\mathrm{MoS}_{\mathrm{ML}}$ MAE (cm)")
+    ax1.set_title("Strictly Causal Component Ablation (0.50 s Swap, N=593)")
+    ax1.set_xlim(0, max(maes) + 1.0)
+    ax1.grid(True, axis="x", alpha=0.25)
+    for bar, val in zip(bars, maes):
+        ax1.text(val + 0.08, bar.get_y() + bar.get_height() / 2, f"{val:.2f} cm", va="center", fontsize=8.1)
+
+    durs = [0.25, 0.50, 0.75]
+    d_keys = ["0.25s", "0.50s", "0.75s"]
+    for m_lbl, m_key, color, marker, ls, y_off in (
+        ("Offline Spline", "Spline", "#1f77b4", "s", "-.", 0.22),
+        ("World CV-Kalman", "CV-Kalman", "#ff7f0e", "^", ":", -0.42),
+        ("Gated+Damped World CV", "Gated-CV", "#9467bd", "d", "--", 0.22),
+        ("Proposed Turn-IMM", "Turn-IMM", "#2ca02c", "o", "-", 0.22),
+    ):
+        ys = [dur_summary[dk][m_key]["mos_ml_mae"] for dk in d_keys]
+        ax2.plot(durs, ys, color=color, marker=marker, ls=ls, lw=2.1, ms=6.5, label=m_lbl)
+        for idx_x, (xv, yv) in enumerate(zip(durs, ys)):
+            # Avoid visual overlap where curves cross near 0.50 s
+            dy = y_off
+            dx = 0.0
+            if m_key == "CV-Kalman" and idx_x == 1:
+                dy = 0.22
+            elif m_key == "Gated-CV" and idx_x == 1:
+                dy = 0.20
+                dx = -0.025
+            elif m_key == "Spline" and idx_x == 1:
+                dy = -0.44
+                dx = 0.020
+            ax2.text(xv + dx, yv + dy, f"{yv:.2f}", ha="center", fontsize=8.0, color=color, fontweight="bold")
+
+    ax2.set_title("Occlusion Duration Stress Sweep (N=593 Turns)")
+    ax2.set_xlabel("Mid-Pivot Limb-Swap Occlusion Duration (s)")
+    ax2.set_ylabel(r"Turning Outer-Lateral $\mathrm{MoS}_{\mathrm{ML}}$ MAE (cm)")
+    ax2.set_xticks(durs)
+    ax2.set_xticklabels(["0.25 s\n(25 frames)", "0.50 s\n(50 frames)", "0.75 s\n(75 frames)"])
+    ax2.set_ylim(0, max(dur_summary[dk][m]["mos_ml_mae"] for dk in d_keys for m in ("Spline", "CV-Kalman", "Gated-CV", "Turn-IMM")) + 1.2)
+    ax2.grid(True, alpha=0.25)
+    ax2.legend(loc="upper left", fontsize=8.3)
+
+    Path("outputs").mkdir(exist_ok=True)
+    plt.tight_layout()
+    plt.savefig(fig_c, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
 def main():
+    import sys
+    if "--replot-only" in sys.argv:
+        data = json.loads(Path("outputs/ablation_sensitivity_summary.json").read_text())
+        order = list(data["ablation"].keys())
+        _plot_figure_c(data["ablation"], data["duration_sweep"], order, Path("outputs/study_ablation_and_duration.png"))
+        print("Replotted Figure C -> outputs/study_ablation_and_duration.png")
+        return
     t0 = time.time()
     j_rest, parents = load_smpl_skeleton("models/smpl/SMPL_NEUTRAL.pkl")
     with open("data/KUL-DT-T_canonical.pkl", "rb") as f:
@@ -409,73 +641,95 @@ def main():
     print(f"  [Pelvis-Yaw 10 deg AR(1) Heading MAE: Raw Hip Axis = {raw_yaw_deg:.2f} deg -> Turn-IMM Fused = {imm_yaw_deg:.2f} deg]")
     print("=" * 108)
 
+    # TABLE 5K: THRESHOLD +/-20% SENSITIVITY SWEEP (KUL N=593)
+    thresh_summary = {}
+    print("\n--- Gate Threshold +/-20% Sensitivity Sweep (KUL-DT-T, N=593) ---")
+    for t_name in ("Nominal", "Thresholds -20%", "Thresholds +20%"):
+        vals = [r["thresh_sens"][t_name] for r in recs]
+        s = {k: float(np.nanmean([v[k] for v in vals])) for k in vals[0].keys()}
+        thresh_summary[t_name] = s
+        print(f"  {t_name:<18} | MPJPE {s['occ_mpjpe']:5.1f} mm | Vel {s['vel_occ']:4.1f}/{s['vel_reacq']:4.1f} cm/s | MoS MAE {s['mos_ml_mae']:5.2f} cm | Flip {s['flip_occ']:4.2f}/{s['flip_reacq']:4.2f}%")
+
+    # TABLE 5L: CLEAN-TURN ZERO-CORRUPTION FALSE-POSITIVE GATE AUDIT
+    def _agg_fp(fp_list):
+        nf = sum(x["n_frames"] for x in fp_list)
+        ng = sum(x["n_gated"] for x in fp_list)
+        nc = sum(x["n_cross"] for x in fp_list)
+        ngc = sum(x["n_gated_cross"] for x in fp_list)
+        nn = sum(x["n_narrow"] for x in fp_list)
+        ngn = sum(x["n_gated_narrow"] for x in fp_list)
+        return {
+            "n_turns": len(fp_list),
+            "n_frames": nf,
+            "gated_pct": float(100.0 * ng / max(nf, 1)),
+            "crossover_frames": nc,
+            "crossover_gated_pct": float(100.0 * ngc / max(nc, 1)),
+            "narrow_frames": nn,
+            "narrow_gated_pct": float(100.0 * ngn / max(nn, 1)),
+        }
+
+    clean_fp_summary = {
+        "kul_all_593": _agg_fp([r["clean_fp"] for r in recs]),
+        "kul_glitch_free": _agg_fp([r["clean_fp"] for r in clean_recs]),
+    }
+    print("\n--- Clean-Turn Zero-Corruption Gate Audit (KUL-DT-T) ---")
+    for k_fp, v_fp in clean_fp_summary.items():
+        print(f"  {k_fp:<18}: overall={v_fp['gated_pct']:.2f}% | crossover={v_fp['crossover_gated_pct']:.2f}% ({v_fp['crossover_frames']} fr) | narrow={v_fp['narrow_gated_pct']:.2f}% ({v_fp['narrow_frames']} fr)")
+
+    # PART N: REPRODUCIBLE E-LC 120 Hz ADVERSARIAL STRESS + CLEAN FP AUDIT (First Walk per Subject)
+    elc_adv_summary = {}
+    elc_path = Path("data/E-LC.pkl")
+    if elc_path.exists():
+        print("\nRunning Reproducible E-LC 120 Hz Adversarial Stress Audit (first unique walk per subject)...")
+        with open(elc_path, "rb") as f:
+            elc_raw = pickle.load(f)
+        seen_h, elc_tasks, wi = set(), [], 0
+        for sid in sorted(elc_raw.keys()):
+            for wid in sorted(elc_raw[sid].keys()):
+                it = elc_raw[sid][wid]
+                p_arr, t_arr = np.asarray(it["pose"], dtype=np.float64), np.asarray(it["trans"], dtype=np.float64)
+                h = hashlib.md5(p_arr[:500].astype(np.float32).tobytes() + t_arr[:500].astype(np.float32).tobytes()).hexdigest()
+                if h in seen_h:
+                    continue
+                seen_h.add(h)
+                elc_tasks.append((wi, sid, wid, p_arr, t_arr, float(it.get("fps", 120.0)), j_rest, parents))
+                wi += 1
+                break
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            elc_recs = [b for bl in pool.map(_elc_adv_worker, elc_tasks, chunksize=1) for b in bl]
+        elc_adv_summary["n_bouts"] = len(elc_recs)
+        elc_adv_summary["n_subjects"] = len({r["subj_id"] for r in elc_recs})
+        for rkey in ("overconfident_swap_95", "hard_overconfident_swap_95", "pelvis_yaw_10deg", "overconfident_plus_yaw10"):
+            elc_adv_summary[rkey] = {}
+            print(f"--- E-LC 120 Hz ({len(elc_recs)} bouts, {elc_adv_summary['n_subjects']} subj): {rkey} ---")
+            for m_name in ("Spline", "CV-Kalman", "Gated-CV", "Turn-IMM"):
+                vals = [r[rkey][m_name] for r in elc_recs]
+                s = {k: float(np.nanmean([v[k] for v in vals])) for k in vals[0].keys()}
+                elc_adv_summary[rkey][m_name] = s
+                print(f"  {m_name:<12} | MPJPE {s['occ_mpjpe']:6.1f} mm | Vel {s['vel_occ']:5.1f}/{s['vel_reacq']:5.1f} cm/s | MoS MAE {s['mos_ml_mae']:5.2f} cm | Flip {s['flip_occ']:5.2f}/{s['flip_reacq']:5.2f}%")
+        clean_fp_summary["elc_first_walk"] = _agg_fp([r["clean_fp"] for r in elc_recs])
+        v_efp = clean_fp_summary["elc_first_walk"]
+        print(f"  E-LC Clean FP ({v_efp['n_turns']} bouts): overall={v_efp['gated_pct']:.3f}% | crossover={v_efp['crossover_gated_pct']:.2f}% | narrow={v_efp['narrow_gated_pct']:.2f}%")
+
     # FIGURE C: COMPONENT ABLATION & DURATION STRESS SWEEP (300 DPI)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 5.0))
-
-    labels_short = [
-        "Full 2-Mode Turn-IMM",
-        "w/o Pelvis Turn Mode",
-        "1-Mode Limb KF",
-        "w/o Bone-Arc Coast",
-        "w/o Re-Acq Ramp",
-        "w/o Mahalanobis Gate",
-        "w/o Tier-2 Anat. Gate",
-        "w/o Anti-Swap Gate",
-        "Gated+Damped World CV",
-        "World CV-Kalman",
-    ]
-    maes = [abl_summary[k]["mos_ml_mae"] for k in order]
-    colors = ["#2ca02c"] + ["#5c9ad2"] * 6 + ["#ff7f0e", "#e377c2", "#d62728"]
-    y_pos = np.arange(len(labels_short))
-    bars = ax1.barh(y_pos, maes, color=colors, alpha=0.88)
-    ax1.set_yticks(y_pos)
-    ax1.set_yticklabels(labels_short, fontsize=8.5)
-    ax1.invert_yaxis()
-    ax1.set_xlabel(r"Turning Outer-Lateral $\mathrm{MoS}_{\mathrm{ML}}$ MAE (cm)")
-    ax1.set_title("Strictly Causal Component Ablation (0.50 s Swap, N=593)")
-    ax1.set_xlim(0, max(maes) + 1.0)
-    ax1.grid(True, axis="x", alpha=0.25)
-    for bar, val in zip(bars, maes):
-        ax1.text(val + 0.08, bar.get_y() + bar.get_height() / 2, f"{val:.2f} cm", va="center", fontsize=8.1)
-
-    durs = [0.25, 0.50, 0.75]
-    d_keys = ["0.25s", "0.50s", "0.75s"]
-    for m_lbl, m_key, color, marker, ls, y_off in (
-        ("Offline Spline", "Spline", "#1f77b4", "s", "-.", 0.16),
-        ("World CV-Kalman", "CV-Kalman", "#ff7f0e", "^", ":", -0.34),
-        ("Gated+Damped World CV", "Gated-CV", "#9467bd", "d", "--", 0.18),
-        ("Proposed Turn-IMM", "Turn-IMM", "#2ca02c", "o", "-", 0.18),
-    ):
-        ys = [dur_summary[dk][m_key]["mos_ml_mae"] for dk in d_keys]
-        ax2.plot(durs, ys, color=color, marker=marker, ls=ls, lw=2.1, ms=6.5, label=m_lbl)
-        for idx_x, (xv, yv) in enumerate(zip(durs, ys)):
-            # Avoid visual overlap where World CV and Gated CV cross
-            dy = y_off
-            if m_key == "CV-Kalman" and idx_x == 1:
-                dy = 0.18
-            elif m_key == "Gated-CV" and idx_x == 1:
-                dy = -0.34
-            ax2.text(xv, yv + dy, f"{yv:.2f}", ha="center", fontsize=8.0, color=color, fontweight="semibold")
-
-    ax2.set_title("Occlusion Duration Stress Sweep (N=593 Turns)")
-    ax2.set_xlabel("Mid-Pivot Limb-Swap Occlusion Duration (s)")
-    ax2.set_ylabel(r"Turning Outer-Lateral $\mathrm{MoS}_{\mathrm{ML}}$ MAE (cm)")
-    ax2.set_xticks(durs)
-    ax2.set_xticklabels(["0.25 s\n(25 frames)", "0.50 s\n(50 frames)", "0.75 s\n(75 frames)"])
-    ax2.set_ylim(0, max(dur_summary[dk][m]["mos_ml_mae"] for dk in d_keys for m in ("Spline", "CV-Kalman", "Gated-CV", "Turn-IMM")) + 1.2)
-    ax2.grid(True, alpha=0.25)
-    ax2.legend(loc="upper left", fontsize=8.3)
-
     Path("outputs").mkdir(exist_ok=True)
     fig_c = Path("outputs/study_ablation_and_duration.png")
-    plt.tight_layout()
-    plt.savefig(fig_c, dpi=300, bbox_inches="tight")
-    plt.close(fig)
+    _plot_figure_c(abl_summary, dur_summary, order, fig_c)
+
+    def _sanitize_json(obj):
+        if isinstance(obj, dict):
+            return {k: _sanitize_json(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_sanitize_json(v) for v in obj]
+        if isinstance(obj, (float, np.floating)):
+            v = float(obj)
+            return None if not np.isfinite(v) else v
+        return obj
 
     json_out = Path("outputs/ablation_sensitivity_summary.json")
     with open(json_out, "w") as f:
         json.dump(
-            {
+            _sanitize_json({
                 "mos_ml_mode": "outer_lateral",
                 "strictly_causal": True,
                 "n_trials": len(recs),
@@ -487,13 +741,17 @@ def main():
                 "glitch_sensitivity": glitch_summary,
                 "anthropometry_sensitivity": anthro_summary,
                 "realism_audits": realism_summary,
+                "threshold_sensitivity": thresh_summary,
+                "clean_turn_false_positive_audit": clean_fp_summary,
+                "elc_adversarial_audits": elc_adv_summary,
                 "pelvis_yaw_10deg_yaw_mae_deg": {
                     "raw_hip": raw_yaw_deg,
                     "turn_imm": imm_yaw_deg,
                 },
-            },
+            }),
             f,
             indent=2,
+            allow_nan=False,
         )
 
     print(f"\nSaved Figure C -> {fig_c}")
