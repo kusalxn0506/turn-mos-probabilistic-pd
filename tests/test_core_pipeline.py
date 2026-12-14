@@ -9,6 +9,8 @@ Runs completely offline without private CARE-PD or SMPL .pkl files (~1-2 seconds
   4. Exact tie-safe pure-NumPy AUPRC & AUROC edge cases
   5. Exact Sherman-Morrison REML LMM & Mundlak Within-Between synthetic recovery
   6. Strict RFC-8259 JSON compliance across all outputs/*.json summaries
+  7. Zero false-positive gating on clean narrow-stance and crossover leg motions
+  8. Exact algebraic equivalence of 12 de Leva (1996) segments -> 22 SMPL joint weights
 """
 
 import json
@@ -35,6 +37,8 @@ from src.imm_filter import (
     reconstruct_world_cv_kalman_causal,
 )
 from src.kinematics import (
+    DE_LEVA_JOINT_WEIGHTS,
+    DE_LEVA_SEGMENTS,
     J_HEAD,
     J_L_ANKLE,
     J_L_COLLAR,
@@ -277,6 +281,52 @@ class TestTurnIMMCorePipeline(unittest.TestCase):
         for jf in json_files:
             with self.subTest(file=jf.name):
                 json.loads(jf.read_text(), parse_constant=_reject_const)
+
+    def test_clean_narrow_stance_and_crossover_zero_false_gating(self):
+        """Clean conf=1.0 narrow stances and midline crossovers must never trigger false gating."""
+        fps, T = 100.0, 400
+        legs = [J_L_KNEE, J_L_ANKLE, J_L_FOOT, J_R_KNEE, J_R_ANKLE, J_R_FOOT]
+        base = make_synthetic_180_turn(fps=fps, duration_s=3.2)[0]
+        t = np.arange(T) / fps
+        bump = np.sin(np.pi * np.clip(t - 1.5, 0.0, 1.0)) ** 2
+        conf = np.ones((T, 22), dtype=np.float64)
+
+        cases = (
+            ("small step in", -0.03, 0.0),
+            ("narrow stance", -0.12, 0.0),
+            ("crossover", -0.30, 0.15),
+            ("step out", 0.30, 0.0),
+        )
+        for name, dx, dz in cases:
+            with self.subTest(case=name):
+                joints = np.repeat(base[None], T, axis=0)
+                for j, w in ((J_L_KNEE, 0.6), (J_L_ANKLE, 1.0), (J_L_FOOT, 1.0)):
+                    joints[:, j, 0] += w * dx * bump
+                    joints[:, j, 2] += dz * bump
+
+                imm = reconstruct_turn_aware_imm(joints, conf, fps=fps)
+                gated_frames = int(imm["gated_mask"][:, legs].any(axis=1).sum())
+                imm_err_cm = float(np.linalg.norm(imm["rec_pos"][:, J_L_FOOT] - joints[:, J_L_FOOT], axis=-1).max() * 100.0)
+                self.assertEqual(gated_frames, 0)
+                self.assertLess(imm_err_cm, 0.6)
+
+                gcv = reconstruct_world_cv_kalman_causal(joints, conf, fps=fps, use_tier2_gate=True, coast_tau=0.14)
+                gcv_err_cm = float(np.linalg.norm(gcv["rec_pos"][:, J_L_FOOT] - joints[:, J_L_FOOT], axis=-1).max() * 100.0)
+                self.assertLess(gcv_err_cm, 0.8)
+
+    def test_de_leva_12_segment_to_22_joint_mapping_exact(self):
+        """12 de Leva (1996) segment CoMs must map identically to the 22 SMPL joint weights."""
+        self.assertEqual(len(DE_LEVA_SEGMENTS), 12)
+        self.assertAlmostEqual(sum(seg[3] for seg in DE_LEVA_SEGMENTS), 1.0, places=12)
+        self.assertAlmostEqual(float(np.sum(DE_LEVA_JOINT_WEIGHTS)), 1.0, places=12)
+
+        rng = np.random.default_rng(123)
+        pts = rng.normal(0.0, 1.0, size=(20, 22, 3))
+        com_seg = np.zeros((20, 3), dtype=np.float64)
+        for j_prox, j_dist, ratio, mass in DE_LEVA_SEGMENTS:
+            com_seg += mass * ((1.0 - ratio) * pts[:, j_prox] + ratio * pts[:, j_dist])
+        com_joint = np.einsum("j,tjk->tk", DE_LEVA_JOINT_WEIGHTS, pts)
+        self.assertTrue(np.allclose(com_seg, com_joint, atol=1e-14))
 
 
 if __name__ == "__main__":
