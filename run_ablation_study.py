@@ -484,12 +484,12 @@ def _plot_figure_c(abl_summary: dict, dur_summary: dict, order: list[str], fig_c
             dx = 0.0
             if m_key == "CV-Kalman" and idx_x == 1:
                 dy = 0.22
-            elif m_key == "Gated-CV" and idx_x == 1:
-                dy = 0.20
-                dx = -0.025
             elif m_key == "Spline" and idx_x == 1:
-                dy = -0.44
-                dx = 0.020
+                dy = 0.20
+                dx = 0.0
+            elif m_key == "Gated-CV" and idx_x == 1:
+                dy = -0.45
+                dx = 0.015
             ax2.text(xv + dx, yv + dy, f"{yv:.2f}", ha="center", fontsize=8.0, color=color, fontweight="bold")
 
     ax2.set_title("Occlusion Duration Stress Sweep (N=593 Turns)")
