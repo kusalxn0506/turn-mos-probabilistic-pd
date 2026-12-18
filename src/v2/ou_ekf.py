@@ -82,6 +82,9 @@ BONE_EDGES: Tuple[Tuple[int, Optional[int], float], ...] = (
     (5, 3, 0.0),      # R foot:   ankle_R (3) -> foot_R (5)
 )
 
+# Contralateral partner index for each of the 6 leg joints (L<->R knee, ankle, foot)
+_CONTRA_LEG = (1, 0, 3, 2, 5, 4)
+
 # 4 discrete label states: 0=(0,0) normal, 1=(0,1) legs swapped, 2=(1,0) hips swapped, 3=(1,1) both
 LABEL_STATES = ((0, 0), (0, 1), (1, 0), (1, 1))
 
@@ -149,9 +152,9 @@ def ou_block_1d(dt: float, tau: float, sigma_v: float) -> Tuple[np.ndarray, np.n
     Exact discrete-time (F, Q) for 1D position-velocity Ornstein-Uhlenbeck SDE:
         dp = v dt,   dv = -(1/tau) v dt + sigma_v * sqrt(2/tau) dW_t
 
-    Uses exact closed form for x = dt/tau >= 1e-4 and 5th-order Taylor expansion
-    for x < 1e-4 so the CWNA limit (tau -> inf with q = 2*sigma_v^2/tau fixed)
-    is accurate to machine precision (~1e-15).
+    Uses exact closed form for x = dt/tau >= 2e-2 and 6th-order Taylor expansion
+    for x < 2e-2 so both intermediate regimes (1e-4 <= dt/tau <= 1e-2) and the
+    CWNA limit (tau -> inf with q = 2*sigma_v^2/tau fixed) are accurate to ~1e-14.
     """
     if dt <= 0.0:
         raise ValueError(f"dt must be positive, got {dt}")
@@ -164,7 +167,7 @@ def ou_block_1d(dt: float, tau: float, sigma_v: float) -> Tuple[np.ndarray, np.n
     a = float(np.exp(-x))
     q_c = 2.0 * (sigma_v * sigma_v) / tau
 
-    if x >= 1e-4:
+    if x >= 2e-2:
         one_minus_a = float(-np.expm1(-x))
         one_minus_a2 = float(-np.expm1(-2.0 * x))
         f12 = tau * one_minus_a
@@ -173,18 +176,21 @@ def ou_block_1d(dt: float, tau: float, sigma_v: float) -> Tuple[np.ndarray, np.n
         q12 = sv2 * tau * (one_minus_a * one_minus_a)
         q22 = sv2 * one_minus_a2
     else:
-        # Exact Taylor series avoiding cancellation when dt / tau << 1
-        f12 = dt * (1.0 - x * (0.5 - x * (1.0 / 6.0 - x * (1.0 / 24.0 - x / 120.0))))
+        # Exact Taylor series avoiding cancellation when dt / tau < 2e-2
+        f12 = dt * (1.0 - x * (0.5 - x * (1.0 / 6.0 - x * (1.0 / 24.0 - x * (1.0 / 120.0 - x / 720.0)))))
         q11 = q_c * (dt ** 3) * (
             1.0 / 3.0
             - 0.25 * x
             + (7.0 / 60.0) * (x ** 2)
             - (1.0 / 24.0) * (x ** 3)
             + (31.0 / 2520.0) * (x ** 4)
+            - (1.0 / 320.0) * (x ** 5)
         )
-        one_m_a_div_x = 1.0 - 0.5 * x + (1.0 / 6.0) * (x ** 2) - (1.0 / 24.0) * (x ** 3)
+        one_m_a_div_x = 1.0 - 0.5 * x + (1.0 / 6.0) * (x ** 2) - (1.0 / 24.0) * (x ** 3) + (1.0 / 120.0) * (x ** 4)
         q12 = 0.5 * q_c * (dt ** 2) * (one_m_a_div_x ** 2)
-        q22 = q_c * dt * (1.0 - x + (2.0 / 3.0) * (x ** 2) - (1.0 / 3.0) * (x ** 3) + (2.0 / 15.0) * (x ** 4))
+        q22 = q_c * dt * (
+            1.0 - x + (2.0 / 3.0) * (x ** 2) - (1.0 / 3.0) * (x ** 3) + (2.0 / 15.0) * (x ** 4) - (2.0 / 45.0) * (x ** 5)
+        )
 
     F = np.array([[1.0, f12], [0.0, a]], dtype=np.float64)
     Q = np.array([[max(q11, 0.0), q12], [q12, max(q22, 0.0)]], dtype=np.float64)
@@ -489,17 +495,29 @@ class CoupledEKFConfig:
     T_normal_body: float = 60.0   # mean time before whole-body mirror (s)
     T_normal_hip: float = 120.0   # mean time before hip-only flip (s)
     T_swap: float = 0.50          # mean swap duration (s)
+    T_outlier_dwell: float = 1.0  # sticky per-joint outlier mean dwell time (s)
     p_cross_non_normal: float = 1e-4
-    eps_outlier: float = 0.01     # per-leg-joint clutter probability
+    eps_outlier: float = 0.01     # per-leg-joint clean-to-outlier entry probability
     r_out: float = 0.75           # uniform clutter sphere radius (m)
+    rho_dup_outlier: float = 0.50 # contralateral-duplicate vs uniform clutter mixture weight
+    sigma_dup_struct: float = 0.02  # structural tolerance (m) for contralateral collapse snap
 
     # Sequential scalar bone-length constraint
     use_bone_constraint: bool = True
     sigma_bone: float = 0.015     # bone model std (m), fit on dev-A
 
-    # Exact Page onset rollback
+    # Exact Page onset rollback (sampling-rate invariant in seconds; S3)
     use_rollback: bool = True
-    rollback_window: int = 10     # L <= 10 frames
+    rollback_window_s: float = 0.30    # 0.30 s -> 9 frames at 30 Hz, 30 frames at 100 Hz
+    rollback_window: Optional[int] = None  # optional explicit frame override
+
+    # Online R chi2_3 gate for hips and upper-body blocks (S1; chi2_3(0.999) = 16.266)
+    online_r_block_chi2_gate: float = 16.266
+
+    # Bounded ring buffer mode for streaming / parallel MLE (S2)
+    # Set True when calling run_rts_smoother(); False bounds buffer to max(rollback, lag) + 2
+    keep_full_history: bool = True
+    max_fixed_lag_s: float = 0.30
 
     # Optional PSD congruence cap (normally never triggered due to OU boundedness)
     max_var_cap: float = 100.0
@@ -568,84 +586,153 @@ def initialize_subject_geometry(
     conf14_seq: Optional[np.ndarray],
     fps: float,
     trust_labels: bool = False,
+    burn_in_sec: float = 0.50,
     de_leva: DeLevaModel = DEFAULT_DE_LEVA_MALE,
 ) -> Dict[str, object]:
     """
-    Initialize half-hip width b, frozen bone lengths L_ref (6,), initial yaw psi_0,
-    and startup hip-swap flag h0 using the first >= 0.5 s of visible motion
-    (hip midpoint speed > 0.3 m/s when available).
+    Strictly causal burn-in geometry & startup-label initialization (fixes B1 & B2).
+
+    Frozen causality policy (B2):
+      - Reads ONLY the fixed causal burn-in prefix [0, burn_in_frames), where
+        burn_in_frames = min(T, max(round(burn_in_sec * fps), 15)).
+      - Emitted outputs are masked (burn-in) for t < burn_in_frames - 1; the tracker
+        starts emitting causally from t = burn_in_frames - 1 onward so NO frame ever
+        uses future observations.
+
+    Startup flip handling (B1):
+      - Detects startup hip flip h0 using hip-midpoint motion on visible burn-in frames.
+      - Disambiguates hip-only flip (state 2: h=1,s=0) vs whole-body mirror (state 3:
+        h=1,s=1) and leg-only startup swap (state 1: h=0,s=1) via leg lateral signs in
+        the resolved pelvis frame.
+      - Applies the chosen startup label permutation to the ENTIRE burn-in window BEFORE
+        computing L_ref and x0, and initializes psi_0 / x0 from the anchor frame
+        init_frame = idx_init[-1] (the last visible burn-in frame, never an invisible frame 0).
     """
     T = len(common14_seq)
-    c14 = np.ones((T, 14), dtype=np.float64) if conf14_seq is None else np.asarray(conf14_seq, dtype=np.float64)
-    hip_L = common14_seq[:, C_HIP_L, :]
-    hip_R = common14_seq[:, C_HIP_R, :]
+    burn_in_frames = min(T, max(int(round(burn_in_sec * fps)), 15))
+    c_win = (
+        np.ones((burn_in_frames, 14), dtype=np.float64)
+        if conf14_seq is None
+        else np.asarray(conf14_seq[:burn_in_frames], dtype=np.float64)
+    )
+    seq_win = np.asarray(common14_seq[:burn_in_frames], dtype=np.float64).copy()
+
+    hip_L = seq_win[:, C_HIP_L, :]
+    hip_R = seq_win[:, C_HIP_R, :]
     mid = 0.5 * (hip_L + hip_R)
 
-    # Hip midpoint velocity for startup forward-direction disambiguation
     dt = 1.0 / fps
     vel_mid = np.zeros_like(mid)
-    if T > 1:
+    if burn_in_frames > 1:
         vel_mid[1:] = (mid[1:] - mid[:-1]) / dt
         vel_mid[0] = vel_mid[1]
     spd_mid = np.linalg.norm(vel_mid[:, [0, 2]], axis=-1)
 
-    hips_vis = (c14[:, C_HIP_L] >= 0.5) & (c14[:, C_HIP_R] >= 0.5)
-    min_frames = max(int(round(0.5 * fps)), 5)
+    hips_vis = (c_win[:, C_HIP_L] >= 0.5) & (c_win[:, C_HIP_R] >= 0.5)
     moving_vis = hips_vis & (spd_mid > 0.30)
 
-    if int(np.sum(moving_vis)) >= min_frames:
-        idx_init = np.flatnonzero(moving_vis)[:min_frames]
-    elif int(np.sum(hips_vis)) >= min_frames:
-        idx_init = np.flatnonzero(hips_vis)[:min_frames]
+    if int(np.sum(moving_vis)) >= 3:
+        idx_init = np.flatnonzero(moving_vis)
+    elif int(np.sum(hips_vis)) >= 1:
+        idx_init = np.flatnonzero(hips_vis)
     else:
-        idx_init = np.arange(min(T, min_frames))
+        idx_init = np.arange(burn_in_frames)
 
-    # Label-free 3D hip half-width b
+    # Label-free 3D hip half-width b over visible burn-in frames
     b_hip = float(0.5 * np.median(np.linalg.norm(hip_L[idx_init] - hip_R[idx_init], axis=-1)))
     b_hip = max(b_hip, 0.05)
 
-    # Initial yaw & startup hip-swap check
-    psi_0 = float(yaw_from_hips(hip_L[0], hip_R[0]))
+    # Determine startup hip flip h0 (when not trusting labels)
     h0 = 0
-    if not trust_labels and len(idx_init) >= 2:
-        v_bar = np.mean(vel_mid[idx_init], axis=0)
-        if np.linalg.norm(v_bar[[0, 2]]) > 0.25:
-            _, _, e_fwd = pelvis_basis(float(yaw_from_hips(np.mean(hip_L[idx_init], axis=0), np.mean(hip_R[idx_init], axis=0))))
-            if float(e_fwd[0] * v_bar[0] + e_fwd[2] * v_bar[2]) < 0.0:
-                psi_0 = float(np.arctan2(np.sin(psi_0 + np.pi), np.cos(psi_0 + np.pi)))
-                h0 = 1
+    s0 = 0
+    if not trust_labels:
+        if len(idx_init) >= 2:
+            v_bar = np.mean(vel_mid[idx_init], axis=0)
+            if np.linalg.norm(v_bar[[0, 2]]) > 0.25:
+                psi_mean = float(yaw_from_hips(np.mean(hip_L[idx_init], axis=0), np.mean(hip_R[idx_init], axis=0)))
+                _, _, e_fwd = pelvis_basis(psi_mean)
+                if float(e_fwd[0] * v_bar[0] + e_fwd[2] * v_bar[2]) < 0.0:
+                    h0 = 1
 
-    # Frozen median bone lengths L_ref (6,) over clean init frames
+        # Disambiguate hip-only (1,0) vs whole-body mirror (1,1), or leg-only (0,1),
+        # using leg lateral signs in the h0-resolved pelvis frame over idx_init!
+        lat_diffs = []
+        for fi in idx_init:
+            p_fi = 0.5 * (seq_win[fi, C_HIP_L] + seq_win[fi, C_HIP_R])
+            psi_fi = float(yaw_from_hips(seq_win[fi, C_HIP_L], seq_win[fi, C_HIP_R]))
+            if h0 == 1:
+                psi_fi = float(np.arctan2(np.sin(psi_fi + np.pi), np.cos(psi_fi + np.pi)))
+            e_lat_fi, _, _ = pelvis_basis(psi_fi)
+            leg_L_lat = 0.5 * (
+                float((seq_win[fi, C_KNEE_L] - p_fi) @ e_lat_fi)
+                + float((seq_win[fi, C_ANKLE_L] - p_fi) @ e_lat_fi)
+            )
+            leg_R_lat = 0.5 * (
+                float((seq_win[fi, C_KNEE_R] - p_fi) @ e_lat_fi)
+                + float((seq_win[fi, C_ANKLE_R] - p_fi) @ e_lat_fi)
+            )
+            lat_diffs.append(leg_L_lat - leg_R_lat)
+        med_lat_diff = float(np.median(lat_diffs))
+        if h0 == 1:
+            # If slot-L legs lie on the RIGHT side (-e_lat) of the flipped pelvis, whole-body mirror!
+            s0 = 1 if med_lat_diff < 0.0 else 0
+        else:
+            # Clear leg-only swap at startup (> 5 cm wrong-side separation)
+            s0 = 1 if med_lat_diff < -0.05 else 0
+
+    # Map (h0, s0) -> state index in LABEL_STATES = ((0,0), (0,1), (1,0), (1,1))
+    startup_hs = 2 * h0 + s0
+    pi0 = np.zeros(4, dtype=np.float64)
+    pi0[startup_hs] = 1.0
+
+    # Apply the chosen startup permutation to the ENTIRE burn-in window BEFORE computing L_ref & x0!
+    seq_perm = seq_win.copy()
+    c_perm = c_win.copy()
+    if h0 == 1:
+        seq_perm[:, [C_HIP_L, C_HIP_R]] = seq_win[:, [C_HIP_R, C_HIP_L]]
+        c_perm[:, [C_HIP_L, C_HIP_R]] = c_win[:, [C_HIP_R, C_HIP_L]]
+    if s0 == 1:
+        for iL, iR in ((C_KNEE_L, C_KNEE_R), (C_ANKLE_L, C_ANKLE_R), (C_FOOT_L, C_FOOT_R)):
+            seq_perm[:, [iL, iR]] = seq_win[:, [iR, iL]]
+            c_perm[:, [iL, iR]] = c_win[:, [iR, iL]]
+
+    # Frozen median bone lengths L_ref (6,) computed strictly from permuted burn-in window
     leg_c_idx = [C_KNEE_L, C_KNEE_R, C_ANKLE_L, C_ANKLE_R, C_FOOT_L, C_FOOT_R]
     L_ref = np.empty(6, dtype=np.float64)
     for e_i, (child_k, parent_k, hip_sign) in enumerate(BONE_EDGES):
         c_idx = leg_c_idx[child_k]
         p_idx = (C_HIP_L if hip_sign > 0 else C_HIP_R) if parent_k is None else leg_c_idx[parent_k]
-        clean_e = (c14[:, c_idx] >= 0.5) & (c14[:, p_idx] >= 0.5)
-        use_idx = np.flatnonzero(clean_e)[: max(min_frames, 15)]
+        clean_e = (c_perm[:, c_idx] >= 0.5) & (c_perm[:, p_idx] >= 0.5)
+        use_idx = np.flatnonzero(clean_e)
         if len(use_idx) == 0:
             use_idx = idx_init
-        dists = np.linalg.norm(common14_seq[use_idx, c_idx] - common14_seq[use_idx, p_idx], axis=-1)
+        dists = np.linalg.norm(seq_perm[use_idx, c_idx] - seq_perm[use_idx, p_idx], axis=-1)
         L_ref[e_i] = float(np.median(dists))
 
-    # Build initial 50D state at frame 0 (using h0-corrected hip labels if flipped)
-    z0, _ = pack_measurement_from_common14(common14_seq[0], None, de_leva=de_leva)
-    if h0 == 1:
-        z0 = z0[_PERM_INDICES[2]]
-    p0 = 0.5 * (z0[0:3] + z0[3:6])
-    R0_T = rot_y(psi_0).T
+    # Anchor x0 and psi_0 at anchor_frame = idx_init[-1] (last visible burn-in frame, causally ready)
+    anchor_frame = int(idx_init[-1])
+    z_anc, _ = pack_measurement_from_common14(seq_perm[anchor_frame], None, de_leva=de_leva)
+    p_anc = 0.5 * (z_anc[0:3] + z_anc[3:6])
+    psi_anc = float(yaw_from_hips(z_anc[0:3], z_anc[3:6]))
+    R_anc_T = rot_y(psi_anc).T
+
     x0 = np.zeros(STATE_DIM, dtype=np.float64)
-    x0[IDX_P] = p0
-    x0[IDX_PSI] = psi_0
-    x0[IDX_UB] = R0_T @ (z0[6:9] - p0)
+    x0[IDX_P] = p_anc
+    x0[IDX_PSI] = psi_anc
+    x0[IDX_UB] = R_anc_T @ (z_anc[6:9] - p_anc)
     for k in range(N_LEGS):
-        x0[LEG_POS_SLICES[k]] = R0_T @ (z0[MEAS_LEG_SLICES[k]] - p0)
+        x0[LEG_POS_SLICES[k]] = R_anc_T @ (z_anc[MEAS_LEG_SLICES[k]] - p_anc)
 
     return {
         "b_hip": b_hip,
         "L_ref": L_ref,
-        "psi_0": psi_0,
+        "psi_0": psi_anc,
         "h0": h0,
+        "s0": s0,
+        "startup_hs": startup_hs,
+        "pi0": pi0,
+        "burn_in_frames": burn_in_frames,
+        "anchor_frame": anchor_frame,
         "x0_pelvis_local": x0,
     }
 
@@ -689,23 +776,27 @@ class CoupledOUEKFTracker:
         # 4x4 label-HMM transition matrix T_hmm[i, j] = P(s_t = j | s_{t-1} = i)
         self.T_hmm = self._build_hmm_transition()
 
-        # Precompute outlier clutter prior log-constants for the 64 leg subsets
-        eps = float(np.clip(cfg.eps_outlier, 1e-12, 1.0 - 1e-12))
-        kappa = 1.0 / ((4.0 / 3.0) * np.pi * (cfg.r_out ** 3))
-        self.prior_log_64 = (
-            _OUT_COUNTS * float(np.log(eps * kappa))
-            + (N_LEGS - _OUT_COUNTS) * float(np.log(1.0 - eps))
-            - 0.5 * _INLIER_DIMS * _LOG_2PI
-        )
+        # Precompute clutter geometry constants for the 64 leg outlier subsets
+        self.kappa_unif = 1.0 / ((4.0 / 3.0) * np.pi * (cfg.r_out ** 3))
+        self.gamma_out = float(-np.expm1(-self.dt / cfg.T_outlier_dwell)) if cfg.T_outlier_dwell > 0 else 1.0
+        self.base_dim_log_64 = -0.5 * _INLIER_DIMS * _LOG_2PI
+        self.log_unif_clutter = float(np.log(max(1.0 - cfg.rho_dup_outlier, 1e-12) * self.kappa_unif))
 
-        # Online R EMA decay
+        # Online R EMA decay & sampling-rate-invariant rollback/ring buffer sizes (S2, S3)
         self.lam_r = float(-np.expm1(-self.dt / cfg.tau_r)) if cfg.tau_r > 0 else 0.0
         self.hip_tilt_var = float(cfg.hip_tilt_std ** 2)
+        if cfg.rollback_window is not None:
+            self.rollback_frames = max(2, int(cfg.rollback_window))
+        else:
+            self.rollback_frames = max(3, int(round(cfg.rollback_window_s * cfg.fps)))
+        max_lag_frames = max(1, int(round(cfg.max_fixed_lag_s * cfg.fps)))
+        self.max_buffer_len = max(self.rollback_frames, max_lag_frames) + 2
 
         # Dynamic state (initialized via reset)
         self.x: np.ndarray = np.zeros(STATE_DIM, dtype=np.float64)
         self.P: np.ndarray = np.eye(STATE_DIM, dtype=np.float64) * 1e-2
         self.pi: np.ndarray = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        self.beta_prev: np.ndarray = np.zeros(N_LEGS, dtype=np.float64)
         self.map_hs: int = 0
         self.r_hat: float = float(np.clip(cfg.r_init, cfg.r_min, cfg.r_max))
         self.frame_idx: int = -1
@@ -763,6 +854,7 @@ class CoupledOUEKFTracker:
             p = np.asarray(pi0, dtype=np.float64).copy()
             self.pi = p / np.sum(p)
         self.map_hs = int(np.argmax(self.pi))
+        self.beta_prev = np.zeros(N_LEGS, dtype=np.float64)
         r0 = self.cfg.r_init if r_init is None else float(r_init)
         self.r_hat = float(np.clip(r0, self.cfg.r_min, self.cfg.r_max))
         self.frame_idx = -1
@@ -937,6 +1029,43 @@ class CoupledOUEKFTracker:
             )
             cur_map_hs = hs_use
         else:
+            # Build sticky per-joint outlier prior + generative contralateral-collapse clutter mixture:
+            # p(z_k | o_k=1, contra inlier) = (1 - rho)*kappa_unif + rho*N(z_k; z_contra, sig2_dup I_3)
+            # When BOTH k and contra(k) are outliers, both use uniform clutter (no double-counting).
+            eps0 = float(np.clip(self.cfg.eps_outlier, 1e-12, 1.0 - 1e-12))
+            eps_k = np.clip(
+                (1.0 - self.beta_prev) * eps0 + self.beta_prev * (1.0 - self.gamma_out),
+                1e-6,
+                1.0 - 1e-6,
+            )
+            log_eps_k = np.log(eps_k)
+            log_1me_k = np.log(1.0 - eps_k)
+            rho_dup = float(self.cfg.rho_dup_outlier)
+            sig2_struct = float(self.cfg.sigma_dup_struct ** 2)
+
+            prior_log_64 = self.base_dim_log_64.copy()
+            for k in range(N_LEGS):
+                ck = _CONTRA_LEG[k]
+                if rho_dup > 0.0:
+                    diff = z_t[MEAS_LEG_SLICES[k]] - z_t[MEAS_LEG_SLICES[ck]]
+                    d2 = float(diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2])
+                    sig2_dup = r_hat_used * (float(g9[3 + k]) + float(g9[3 + ck])) + sig2_struct
+                    log_g_dup = -1.5 * _LOG_2PI - 1.5 * float(np.log(sig2_dup)) - 0.5 * d2 / sig2_dup
+                    a_u = self.log_unif_clutter
+                    b_d = float(np.log(rho_dup)) + log_g_dup
+                    m_ab = a_u if a_u >= b_d else b_d
+                    log_clutter_dup = m_ab + float(np.log(np.exp(a_u - m_ab) + np.exp(b_d - m_ab)))
+                else:
+                    log_clutter_dup = self.log_unif_clutter
+
+                is_out = _OUT_MASKS[:, k]
+                contra_in = ~_OUT_MASKS[:, ck]
+                prior_log_64 += np.where(
+                    is_out,
+                    log_eps_k[k] + np.where(contra_in, log_clutter_dup, self.log_unif_clutter),
+                    log_1me_k[k],
+                )
+
             # Batched Cholesky over ONLY the 64 unique outlier-masked covariances!
             S_batch = S[None, :, :] * _MASK_MAT + _DIAG_PAD  # (64, 27, 27)
             L_batch = np.linalg.cholesky(S_batch)            # (64, 27, 27)
@@ -950,7 +1079,7 @@ class CoupledOUEKFTracker:
             quad_64x4 = np.sum(Y_batch * Y_batch, axis=1)          # (64, 4)
 
             log_lik_64x4 = (
-                self.prior_log_64[:, None]
+                prior_log_64[:, None]
                 - logdet_half_64[:, None]
                 - 0.5 * quad_64x4
             )  # (64, 4)
@@ -1042,7 +1171,7 @@ class CoupledOUEKFTracker:
             and (cur_map_hs != prev_hs)
             and (len(self.buffer) >= 2)
         ):
-            L = min(int(self.cfg.rollback_window), len(self.buffer) - 1)
+            L = min(self.rollback_frames, len(self.buffer) - 1)
             # Candidate onset positions u_idx in [len(buf)-L, len(buf)-1]
             # Anchor at u_idx - 1 is guaranteed to exist!
             start_pos = len(self.buffer) - L
@@ -1075,30 +1204,40 @@ class CoupledOUEKFTracker:
             P_post = P_rb.copy()
             self.rollback_events.append((t, onset_frame, prev_hs, cur_map_hs))
 
+        # Bounded ring-buffer eviction when full RTS history is not requested (S2)
+        if (not self.cfg.keep_full_history) and (len(self.buffer) > self.max_buffer_len):
+            del self.buffer[: len(self.buffer) - self.max_buffer_len]
+
         # ------------------------------------------------------------------
-        # Step 8: Online Innovation-Matched R Adaptation (Pre-Update Innovations)
+        # Step 8: Online Innovation-Matched R Adaptation (Pre-Update + chi2_3 Gate S1)
         # ------------------------------------------------------------------
         if self.cfg.adapt_r and (float(pi_post[cur_map_hs]) > 0.90):
             e_map = E_4[cur_map_hs]
-            # Trace of H_j P^- H_j^T for each 3D joint block = sum of 3 diag entries of HP @ H.T
             hph_diag = np.einsum("ij,ij->i", HP, H)  # (27,)
+            chi2_gate = float(self.cfg.online_r_block_chi2_gate)
             nu_terms: List[float] = []
 
-            # Hips (subtract 3 * hip_tilt_var)
+            # Hips (subtract 3 * hip_tilt_var, guarded by per-block chi2_3 gate S1)
             for h_i in (0, 1):
                 sl = slice(3 * h_i, 3 * h_i + 3)
                 g_val = float(g9[h_i])
                 if g_val > 1e-8:
-                    e2 = float(e_map[sl] @ e_map[sl])
-                    tr_hph = float(np.sum(hph_diag[sl]))
-                    nu_terms.append((e2 - tr_hph - 3.0 * self.hip_tilt_var) / (3.0 * g_val))
+                    e_blk = e_map[sl]
+                    d2_blk = float(e_blk @ np.linalg.solve(S[sl, sl], e_blk))
+                    if d2_blk < chi2_gate:
+                        e2 = float(e_blk @ e_blk)
+                        tr_hph = float(np.sum(hph_diag[sl]))
+                        nu_terms.append((e2 - tr_hph - 3.0 * self.hip_tilt_var) / (3.0 * g_val))
 
-            # Upper-body centroid
+            # Upper-body centroid (guarded by per-block chi2_3 gate S1)
             g_ub = float(g9[2])
             if g_ub > 1e-8:
-                e2 = float(e_map[6:9] @ e_map[6:9])
-                tr_hph = float(np.sum(hph_diag[6:9]))
-                nu_terms.append((e2 - tr_hph) / (3.0 * g_ub))
+                e_ub = e_map[6:9]
+                d2_ub = float(e_ub @ np.linalg.solve(S[6:9, 6:9], e_ub))
+                if d2_ub < chi2_gate:
+                    e2 = float(e_ub @ e_ub)
+                    tr_hph = float(np.sum(hph_diag[6:9]))
+                    nu_terms.append((e2 - tr_hph) / (3.0 * g_ub))
 
             # Clean leg joints (beta_{k | map} < 0.1)
             for k in range(N_LEGS):
@@ -1121,14 +1260,16 @@ class CoupledOUEKFTracker:
         self.x = x_post.copy()
         self.P = P_post.copy()
         self.pi = pi_post.copy()
+        self.beta_prev = beta_4x6[cur_map_hs].copy()
         self.map_hs = cur_map_hs
 
-        self.emitted_x.append(x_post.copy())
-        self.emitted_P.append(P_post.copy())
-        self.emitted_pi.append(pi_post.copy())
-        self.emitted_r_hat.append(self.r_hat)
-        self.emitted_nis.append(nis_val)
-        self.emitted_beta.append(beta_4x6[cur_map_hs].copy())
+        if self.cfg.keep_full_history:
+            self.emitted_x.append(x_post.copy())
+            self.emitted_P.append(P_post.copy())
+            self.emitted_pi.append(pi_post.copy())
+            self.emitted_r_hat.append(self.r_hat)
+            self.emitted_nis.append(nis_val)
+            self.emitted_beta.append(beta_4x6[cur_map_hs].copy())
 
         return {
             "frame_idx": t,
