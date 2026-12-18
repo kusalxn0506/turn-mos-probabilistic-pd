@@ -104,10 +104,13 @@ def triangulate_common14_two_view(
     vis2_14: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Triangulate all 7 symmetric L/R pairs (14 canonical landmarks) from 2 calibrated views:
-      1. Fix cross-view label mismatches per L/R pair by comparing (L1-L2, R1-R2) vs (L1-R2, R1-L2)
-         and choosing lower total visibility-weighted reprojection error.
-      2. Compute scalar confidence c_j = min(v_{1,j}, v_{2,j}).
+    Triangulate all 7 symmetric L/R pairs (14 canonical landmarks) from 2 calibrated views (S4):
+      1. Lower-limb leg chains (knee, ankle, foot) are paired JOINTLY as a full leg chain
+         so a leg never mixes knee from one side with ankle from the other.
+      2. Other symmetric pairs (hips, shoulders, elbows, wrists) are paired individually.
+      3. When straight vs. crossed reprojection costs are close (ambiguity ratio > 0.5),
+         scalar confidence c_j = min(v_{1,j}, v_{2,j}) is discounted proportionally so g(c_j)
+         naturally inflates measurement variance on geometrically ambiguous frames.
 
     Returns (X_14 (14, 3), conf_14 (14,), reproj_rms_14 (14,)).
     """
@@ -116,36 +119,61 @@ def triangulate_common14_two_view(
     c_out = np.empty(N_COMMON, dtype=np.float64)
     rms_out = np.empty(N_COMMON, dtype=np.float64)
 
-    for pair_idx in range(0, N_COMMON, 2):
-        iL, iR = pair_idx, pair_idx + 1
-        # Straight pairing: (L1, L2) and (R1, R2)
+    def _eval_pair(iL: int, iR: int):
         p_LL = np.stack([pts1_14[iL], pts2_14[iL]], axis=0)
         v_LL = np.array([vis1_14[iL], vis2_14[iL]], dtype=np.float64)
         p_RR = np.stack([pts1_14[iR], pts2_14[iR]], axis=0)
         v_RR = np.array([vis1_14[iR], vis2_14[iR]], dtype=np.float64)
         XL_0, rL_0 = triangulate_point_weighted_dlt_gn(P_pair, p_LL, v_LL)
         XR_0, rR_0 = triangulate_point_weighted_dlt_gn(P_pair, p_RR, v_RR)
-        cost_straight = (rL_0 ** 2) * float(np.sum(v_LL)) + (rR_0 ** 2) * float(np.sum(v_RR))
+        cost_0 = (rL_0 ** 2) * float(np.sum(v_LL)) + (rR_0 ** 2) * float(np.sum(v_RR))
 
-        # Crossed pairing: (L1, R2) and (R1, L2)
         p_LR = np.stack([pts1_14[iL], pts2_14[iR]], axis=0)
         v_LR = np.array([vis1_14[iL], vis2_14[iR]], dtype=np.float64)
         p_RL = np.stack([pts1_14[iR], pts2_14[iL]], axis=0)
         v_RL = np.array([vis1_14[iR], vis2_14[iL]], dtype=np.float64)
         XL_1, rL_1 = triangulate_point_weighted_dlt_gn(P_pair, p_LR, v_LR)
         XR_1, rR_1 = triangulate_point_weighted_dlt_gn(P_pair, p_RL, v_RL)
-        cost_cross = (rL_1 ** 2) * float(np.sum(v_LR)) + (rR_1 ** 2) * float(np.sum(v_RL))
+        cost_1 = (rL_1 ** 2) * float(np.sum(v_LR)) + (rR_1 ** 2) * float(np.sum(v_RL))
+        return (XL_0, XR_0, rL_0, rR_0, cost_0), (XL_1, XR_1, rL_1, rR_1, cost_1)
 
-        if cost_cross < cost_straight:
-            X_out[iL], X_out[iR] = XL_1, XR_1
-            rms_out[iL], rms_out[iR] = rL_1, rR_1
-            c_out[iL] = float(min(vis1_14[iL], vis2_14[iR]))
-            c_out[iR] = float(min(vis1_14[iR], vis2_14[iL]))
+    def _ambiguity_scale(c0: float, c1: float) -> float:
+        hi = max(c0, c1, 1e-12)
+        ratio = min(c0, c1) / hi  # 0 = crisp separation, 1 = completely ambiguous
+        if ratio <= 0.5:
+            return 1.0
+        # Smoothly discount confidence down to 0.5x when both pairings are indistinguishable
+        return float(1.0 - 0.5 * ((ratio - 0.5) / 0.5))
+
+    # 1. Decide full leg chain (knee=2/3, ankle=4/5, foot=6/7) jointly (S4)
+    leg_pairs = ((2, 3), (4, 5), (6, 7))
+    leg_res = [_eval_pair(iL, iR) for iL, iR in leg_pairs]
+    cost_leg_0 = sum(r0[4] for r0, _ in leg_res)
+    cost_leg_1 = sum(r1[4] for _, r1 in leg_res)
+    leg_scale = _ambiguity_scale(cost_leg_0, cost_leg_1)
+    use_cross_leg = cost_leg_1 < cost_leg_0
+    for (iL, iR), (r0, r1) in zip(leg_pairs, leg_res):
+        if use_cross_leg:
+            X_out[iL], X_out[iR], rms_out[iL], rms_out[iR] = r1[0], r1[1], r1[2], r1[3]
+            c_out[iL] = float(min(vis1_14[iL], vis2_14[iR])) * leg_scale
+            c_out[iR] = float(min(vis1_14[iR], vis2_14[iL])) * leg_scale
         else:
-            X_out[iL], X_out[iR] = XL_0, XR_0
-            rms_out[iL], rms_out[iR] = rL_0, rR_0
-            c_out[iL] = float(min(vis1_14[iL], vis2_14[iL]))
-            c_out[iR] = float(min(vis1_14[iR], vis2_14[iR]))
+            X_out[iL], X_out[iR], rms_out[iL], rms_out[iR] = r0[0], r0[1], r0[2], r0[3]
+            c_out[iL] = float(min(vis1_14[iL], vis2_14[iL])) * leg_scale
+            c_out[iR] = float(min(vis1_14[iR], vis2_14[iR])) * leg_scale
+
+    # 2. Pair hips (0/1) and upper-body pairs (8/9, 10/11, 12/13) with ambiguity discount
+    for iL, iR in ((0, 1), (8, 9), (10, 11), (12, 13)):
+        r0, r1 = _eval_pair(iL, iR)
+        sc = _ambiguity_scale(r0[4], r1[4])
+        if r1[4] < r0[4]:
+            X_out[iL], X_out[iR], rms_out[iL], rms_out[iR] = r1[0], r1[1], r1[2], r1[3]
+            c_out[iL] = float(min(vis1_14[iL], vis2_14[iR])) * sc
+            c_out[iR] = float(min(vis1_14[iR], vis2_14[iL])) * sc
+        else:
+            X_out[iL], X_out[iR], rms_out[iL], rms_out[iR] = r0[0], r0[1], r0[2], r0[3]
+            c_out[iL] = float(min(vis1_14[iL], vis2_14[iL])) * sc
+            c_out[iR] = float(min(vis1_14[iR], vis2_14[iR])) * sc
 
     return X_out, c_out, rms_out
 
@@ -196,23 +224,28 @@ def fit_visibility_variance_lookup(
     n_bins: int = 10,
 ) -> VisibilityVarianceLookup:
     """
-    Fit non-increasing decile g(c) table on unswapped dev-A frames:
+    Fit non-increasing quantile g(c) table on unswapped dev-A frames (handles tied/saturated
+    visibilities near 1.0 cleanly by deduplicating interior bin edges, S5):
         g(bin) = median(||z_j - g_j||^2 / 3) -> PAVA non-increasing -> normalize g(top) = 1.0.
     """
     c = np.asarray(conf_samples, dtype=np.float64).ravel()
     e2 = np.asarray(sq_err_3d, dtype=np.float64).ravel()
     qs = np.linspace(0.0, 100.0, n_bins + 1)
-    edges = np.percentile(c, qs)
-    edges[0] = -np.inf
-    edges[-1] = np.inf
+    interior = np.unique(np.percentile(c, qs[1:-1]))
+    # Remove any interior boundary that equals the min or max so no outer bin is empty
+    c_min, c_max = float(np.min(c)), float(np.max(c))
+    interior = interior[(interior > c_min) & (interior < c_max)]
+    edges = np.concatenate(([-np.inf], interior, [np.inf]))
+    k_bins = len(edges) - 1
 
-    raw_g = np.empty(n_bins, dtype=np.float64)
-    counts = np.empty(n_bins, dtype=np.float64)
-    for b in range(n_bins):
-        mask = (c >= edges[b]) & (c < edges[b + 1]) if b < n_bins - 1 else (c >= edges[b])
+    raw_g = np.empty(k_bins, dtype=np.float64)
+    counts = np.empty(k_bins, dtype=np.float64)
+    global_med = float(np.median(e2) / 3.0)
+    for b in range(k_bins):
+        mask = (c >= edges[b]) & (c < edges[b + 1]) if b < k_bins - 1 else (c >= edges[b])
         cnt = int(np.sum(mask))
         counts[b] = max(float(cnt), 1.0)
-        raw_g[b] = float(np.median(e2[mask]) / 3.0) if cnt > 0 else float(np.median(e2) / 3.0)
+        raw_g[b] = float(np.median(e2[mask]) / 3.0) if cnt > 0 else global_med
 
     iso_g = _pava_non_increasing(raw_g, counts)
     top_val = max(float(iso_g[-1]), 1e-12)
