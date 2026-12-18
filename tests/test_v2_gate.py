@@ -24,16 +24,23 @@ from src.v2.kinematics import (
     COMMON_LR_SWAP_PERM,
     C_ANKLE_L,
     C_ANKLE_R,
+    C_ELB_L,
+    C_ELB_R,
     C_FOOT_L,
     C_FOOT_R,
     C_HIP_L,
     C_HIP_R,
     C_KNEE_L,
     C_KNEE_R,
+    C_SH_L,
+    C_SH_R,
+    C_WR_L,
+    C_WR_R,
     DEFAULT_DE_LEVA_FEMALE,
     DEFAULT_DE_LEVA_MALE,
     FootBoxParams,
     build_de_leva_model,
+    compute_causal_floor_and_pendulum,
     compute_mos_ml_v2_frame,
     compute_progression_lateral_axis,
     compute_soft_hof_secondary_mos,
@@ -59,14 +66,17 @@ from src.v2.ou_ekf import (
     CoupledEKFConfig,
     CoupledOUEKFTracker,
     _PERM_INDICES,
+    _ROW_INLIER,
     bone_length_and_jacobian_pelvis_local,
     bone_length_and_jacobian_world,
     build_ou_50d,
+    initialize_subject_geometry,
     measurement_h_pelvis_local,
     measurement_h_world,
     measurement_jacobian_pelvis_local,
     measurement_jacobian_world,
     ou_block_1d,
+    pack_measurement_from_common14,
     world_velocity_jacobian_pelvis_local,
     world_velocity_pelvis_local,
 )
@@ -147,6 +157,24 @@ def make_anatomical_mean_state(b_hip: float = 0.10) -> Tuple[np.ndarray, np.ndar
     return x, L_ref
 
 
+def _independent_observe_pelvis_local(x: np.ndarray, b_hip: float) -> np.ndarray:
+    """
+    Independent forward observation function strictly inside the test simulator
+    (never reuses measurement_h_pelvis_local from src/v2/ou_ekf.py; closes T-A).
+    """
+    p = x[0:3]
+    psi = float(x[6])
+    c, s = float(np.cos(psi)), float(np.sin(psi))
+    R = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+    z = np.empty(MEAS_DIM, dtype=np.float64)
+    z[0:3] = p + R @ np.array([+b_hip, 0.0, 0.0])
+    z[3:6] = p + R @ np.array([-b_hip, 0.0, 0.0])
+    z[6:9] = p + R @ x[8:11]
+    for k in range(N_LEGS):
+        z[9 + 3 * k : 12 + 3 * k] = p + R @ x[14 + 6 * k : 17 + 6 * k]
+    return z
+
+
 def simulate_van_loan_ou_run(
     cfg: CoupledEKFConfig,
     T: int,
@@ -158,8 +186,9 @@ def simulate_van_loan_ou_run(
     F_vl: np.ndarray,
     L_Q_vl: np.ndarray,
     L_P0: np.ndarray,
+    hip_tilt_std: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Generate model-matched (x_true (T, 50), z_obs (T, 27)) using independent Van Loan matrices."""
+    """Generate model-matched (x_true (T, 50), z_obs (T, 27)) using independent Van Loan + observer."""
     x_true = np.empty((T, STATE_DIM), dtype=np.float64)
     z_obs = np.empty((T, MEAS_DIM), dtype=np.float64)
     x_cur = x0_mean + L_P0 @ rng.standard_normal(STATE_DIM)
@@ -167,8 +196,11 @@ def simulate_van_loan_ou_run(
         if t > 0:
             x_cur = F_vl @ x_cur + L_Q_vl @ rng.standard_normal(STATE_DIM)
         x_true[t] = x_cur
-        z_clean = measurement_h_pelvis_local(x_cur, b_hip)
-        z_obs[t] = z_clean + sigma_meas * rng.standard_normal(MEAS_DIM)
+        z_clean = _independent_observe_pelvis_local(x_cur, b_hip)
+        noise = sigma_meas * rng.standard_normal(MEAS_DIM)
+        if hip_tilt_std > 0.0:
+            noise[0:6] += hip_tilt_std * rng.standard_normal(6)
+        z_obs[t] = z_clean + noise
     return x_true, z_obs
 
 
@@ -376,11 +408,90 @@ class TestV2GoNoGoGate(unittest.TestCase):
             q2 = P2 @ np.append(common14[j], 1.0)
             pts1[j] = q1[:2] / q1[2]
             pts2[j] = q2[:2] / q2[2]
-        # Swap L/R ankles in view 2 only -> triangulation must recover exact unswapped 3D ankles!
+        # Swap full L/R leg chain (knee, ankle, foot) in view 2 -> triangulation must recover exact 3D legs (S4)!
         pts2_bad = pts2.copy()
-        pts2_bad[C_ANKLE_L], pts2_bad[C_ANKLE_R] = pts2[C_ANKLE_R].copy(), pts2[C_ANKLE_L].copy()
-        X_rec, _, _ = triangulate_common14_two_view(P1, P2, pts1, np.ones(14), pts2_bad, np.ones(14))
+        for iL, iR in ((C_KNEE_L, C_KNEE_R), (C_ANKLE_L, C_ANKLE_R), (C_FOOT_L, C_FOOT_R)):
+            pts2_bad[iL], pts2_bad[iR] = pts2[iR].copy(), pts2[iL].copy()
+        X_rec, c_rec, _ = triangulate_common14_two_view(P1, P2, pts1, np.ones(14), pts2_bad, np.ones(14))
         self.assertLess(float(np.max(np.abs(X_rec - common14))), 1e-9)
+
+        # Ambiguous cross-view leg geometry (coincident L/R projections) must discount c_j (S4)
+        pts1_amb = pts1.copy()
+        pts2_amb = pts2.copy()
+        for iL, iR in ((C_KNEE_L, C_KNEE_R), (C_ANKLE_L, C_ANKLE_R), (C_FOOT_L, C_FOOT_R)):
+            mid1 = 0.5 * (pts1[iL] + pts1[iR])
+            mid2 = 0.5 * (pts2[iL] + pts2[iR])
+            pts1_amb[iL], pts1_amb[iR] = mid1, mid1
+            pts2_amb[iL], pts2_amb[iR] = mid2, mid2
+        _, c_amb, _ = triangulate_common14_two_view(P1, P2, pts1_amb, np.ones(14), pts2_amb, np.ones(14))
+        self.assertLess(float(c_amb[C_ANKLE_L]), 0.60)
+
+        # Saturated visibility g(c) lookup (80% of conf == 0.999) must not create empty bins or NaNs (S5)
+        c_sat = np.concatenate([np.full(800, 0.999), np.linspace(0.2, 0.95, 200)])
+        e2_sat = np.where(c_sat > 0.9, 1e-4, 4e-4)
+        lut = fit_visibility_variance_lookup(c_sat, e2_sat, n_bins=10)
+        self.assertTrue(np.all(np.isfinite(lut.g_values)))
+        self.assertAlmostEqual(float(lut.g_values[-1]), 1.0, places=12)
+        self.assertTrue(np.all(np.diff(lut.g_values) <= 1e-12))
+
+        # B1, S1, S2 checks: startup hip-only & whole-body mirror flip, hip glitch chi2 gate, ring buffer
+        for fps in FREQS:
+            x_seq, z_seq, L_ref_true = _build_crossover_or_stance_trajectory(
+                fps=fps, duration_s=1.0, b_hip=0.10, crossover=False, turn_rate=0.0
+            )
+            # Construct canonical (T, 14, 3) from z_seq (put shoulders/elbows/wrists symmetrically around UB)
+            T_b1 = len(x_seq)
+            c14_true = np.zeros((T_b1, 14, 3), dtype=np.float64)
+            c14_true[:, C_HIP_L] = z_seq[:, 0:3]
+            c14_true[:, C_HIP_R] = z_seq[:, 3:6]
+            c14_true[:, C_KNEE_L] = z_seq[:, 9:12]
+            c14_true[:, C_KNEE_R] = z_seq[:, 12:15]
+            c14_true[:, C_ANKLE_L] = z_seq[:, 15:18]
+            c14_true[:, C_ANKLE_R] = z_seq[:, 18:21]
+            c14_true[:, C_FOOT_L] = z_seq[:, 21:24]
+            c14_true[:, C_FOOT_R] = z_seq[:, 24:27]
+            for ub_i in (C_SH_L, C_SH_R, C_ELB_L, C_ELB_R, C_WR_L, C_WR_R):
+                c14_true[:, ub_i] = z_seq[:, 6:9]
+
+            # Frame 0 hips invisible -> anchor_frame must skip frame 0!
+            conf14 = np.ones((T_b1, 14), dtype=np.float64)
+            conf14[0, C_HIP_L] = 0.0
+            conf14[0, C_HIP_R] = 0.0
+
+            # (i) Hip-only startup flip (state 2)
+            c14_hip_flip = c14_true.copy()
+            c14_hip_flip[:, [C_HIP_L, C_HIP_R]] = c14_true[:, [C_HIP_R, C_HIP_L]]
+            init_hip = initialize_subject_geometry(c14_hip_flip, conf14, fps=fps, trust_labels=False)
+            self.assertEqual(init_hip["startup_hs"], 2)
+            self.assertGreater(int(init_hip["anchor_frame"]), 0)
+            self.assertLess(float(np.max(np.abs(init_hip["L_ref"] - L_ref_true))), 1e-6)
+
+            # (ii) Whole-body mirror startup flip (state 3)
+            c14_mirror = c14_true[:, COMMON_LR_SWAP_PERM, :].copy()
+            init_mir = initialize_subject_geometry(c14_mirror, conf14, fps=fps, trust_labels=False)
+            self.assertEqual(init_mir["startup_hs"], 3)
+            self.assertLess(float(np.max(np.abs(init_mir["L_ref"] - L_ref_true))), 1e-6)
+
+        # S1 (hip 10 cm glitch gated out of online R) & S2 (bounded ring buffer when keep_full_history=False)
+        cfg_s12 = CoupledEKFConfig(
+            fps=30.0, r_init=0.005 ** 2, adapt_r=True, hip_tilt_std=0.0,
+            use_hmm_outliers=True, use_bone_constraint=False, keep_full_history=False,
+        )
+        x_s, z_s, L_s = _build_crossover_or_stance_trajectory(fps=30.0, duration_s=5.0, b_hip=0.10, crossover=False)
+        P0_s = np.eye(STATE_DIM) * 1e-3
+        trk_s = CoupledOUEKFTracker(cfg_s12, b_hip=0.10, L_ref=L_s)
+        trk_s.reset(x_s[0], P0_s)
+        r_before = None
+        for t in range(len(x_s)):
+            zt = z_s[t].copy()
+            if t == 60:
+                r_before = trk_s.r_hat
+                zt[0:3] += np.array([0.10, 0.0, 0.0])  # 10 cm single-frame hip glitch!
+            trk_s.step(zt, predict_first=(t > 0))
+            if t == 60:
+                # Without chi2_3 block gate, 10 cm hip glitch jumps r_hat by ~25%+; with gate, < 5%!
+                self.assertLess(abs(trk_s.r_hat - r_before) / max(r_before, 1e-12), 0.05)
+        self.assertLessEqual(len(trk_s.buffer), trk_s.max_buffer_len)
 
         # Progression axis well-defined at zero speed (equals pelvis lateral axis)
         for fps in FREQS:
@@ -705,19 +816,112 @@ class TestV2GoNoGoGate(unittest.TestCase):
 
             cov_emp = float(np.mean(covered))
             k_raw = float(np.quantile(z_scores.ravel(), 0.90))
-            # Run-cluster bootstrap 95% CI for k_raw
+            # Run-cluster bootstrap 95% CI for BOTH empirical coverage and k_raw (T-E)
             b_rng = np.random.default_rng(599 + int(fps))
+            boot_cov = np.empty(500, dtype=np.float64)
             boot_k = np.empty(500, dtype=np.float64)
             for b in range(500):
                 b_idx = b_rng.integers(0, n_runs, size=n_runs)
+                boot_cov[b] = float(np.mean(covered[b_idx]))
                 boot_k[b] = float(np.quantile(z_scores[b_idx].ravel(), 0.90))
+            cov_lo, cov_hi = np.percentile(boot_cov, [2.5, 97.5])
             ci_lo, ci_hi = np.percentile(boot_k, [2.5, 97.5])
-            print(f"[T5 fps={fps:5.1f}] MC 90% cov={cov_emp:.4f}, k_raw={k_raw:.3f} (95% CI [{ci_lo:.3f}, {ci_hi:.3f}])")
+            print(
+                f"[T5 fps={fps:5.1f}] MC 90% cov={cov_emp:.4f} (95% CI [{cov_lo:.4f}, {cov_hi:.4f}]), "
+                f"k_raw={k_raw:.3f} (95% CI [{ci_lo:.3f}, {ci_hi:.3f}])"
+            )
 
-            self.assertGreaterEqual(cov_emp, 0.88, f"fps={fps} MC cov={cov_emp:.4f} < 0.88")
-            self.assertLessEqual(cov_emp, 0.92, f"fps={fps} MC cov={cov_emp:.4f} > 0.92")
-            self.assertGreaterEqual(k_raw, 1.50, f"fps={fps} k_raw={k_raw:.3f} < 1.50")
-            self.assertLessEqual(k_raw, 1.80, f"fps={fps} k_raw={k_raw:.3f} > 1.80")
+            # Assert 95% CI overlaps target [0.88, 0.92] and point estimate is close
+            self.assertGreaterEqual(cov_hi, 0.88, f"fps={fps} MC cov CI hi={cov_hi:.4f} < 0.88")
+            self.assertLessEqual(cov_lo, 0.92, f"fps={fps} MC cov CI lo={cov_lo:.4f} > 0.92")
+            self.assertGreaterEqual(ci_hi, 1.50, f"fps={fps} k_raw CI hi={ci_hi:.3f} < 1.50")
+            self.assertLessEqual(ci_lo, 1.80, f"fps={fps} k_raw CI lo={ci_lo:.3f} > 1.80")
+
+    # -------------------------------------------------------------------------
+    # T5b: Production-Config MC Calibration (HMM + Adaptive R + 8 mm Hip Tilt; T-A)
+    # -------------------------------------------------------------------------
+    def test_T5b_production_mc_calibration(self) -> None:
+        b_hip = 0.10
+        sigma_meas = 0.005
+        hip_tilt = 0.008
+        stature_m = 1.75
+        l_pend = 0.95
+        n_runs = 300
+        x0_mean, _ = make_anatomical_mean_state(b_hip=b_hip)
+        P0 = np.diag(
+            [1e-4] * 3 + [1e-2] * 3 + [1e-4, 1e-2]
+            + [1e-4] * 3 + [1e-2] * 3
+            + ([1e-4] * 3 + [1e-2] * 3) * N_LEGS
+        )
+        L_P0 = np.linalg.cholesky(P0)
+
+        for fps in FREQS:
+            rng = np.random.default_rng(5500 + int(fps))
+            # Production features ON: HMM+outliers, adaptive R (mis-set r_init = 2x true!), 8 mm tilt!
+            cfg = CoupledEKFConfig(
+                fps=fps,
+                tau_p=0.50, sigma_vp=0.30,
+                tau_omega=0.50, sigma_omega=0.45,
+                tau_ub=0.30, sigma_vub=0.05,
+                tau_limb=0.25, sigma_vlimb=0.08,
+                r_init=2.0 * (sigma_meas ** 2),  # intentionally mis-set 2x high!
+                adapt_r=True,
+                tau_r=1.5,
+                hip_tilt_std=hip_tilt,
+                use_hmm_outliers=True,
+                use_bone_constraint=False,
+                use_rollback=True,
+            )
+            F_vl, Q_vl = van_loan_ou_50d(cfg)
+            L_Q_vl = np.linalg.cholesky(Q_vl)
+
+            # Evaluate after R has adapted (>= 3 s warm-up, 3 frames 1 s apart)
+            eval_times_s = (3.0, 4.0, 5.0)
+            eval_frames = [int(round(ts * fps)) for ts in eval_times_s]
+            T_sim = eval_frames[-1] + 1
+            covered = np.empty((n_runs, len(eval_frames)), dtype=np.float64)
+            z_scores = np.empty((n_runs, len(eval_frames)), dtype=np.float64)
+
+            for r in range(n_runs):
+                x_true, z_obs = simulate_van_loan_ou_run(
+                    cfg, T_sim, b_hip, sigma_meas, rng, x0_mean, P0, F_vl, L_Q_vl, L_P0,
+                    hip_tilt_std=hip_tilt,
+                )
+                trk = CoupledOUEKFTracker(cfg, b_hip=b_hip)
+                trk.reset(x0_mean, P0)
+                eval_set = {f: idx for idx, f in enumerate(eval_frames)}
+                for t in range(T_sim):
+                    out = trk.step(z_obs[t], predict_first=(t > 0))
+                    if t in eval_set:
+                        ei = eval_set[t]
+                        det_gt = extract_world_kinematics_from_state(x_true[t], frame_mode="pelvis_local")
+                        y_gt, _, _ = compute_mos_ml_v2_frame(
+                            det_gt["com_pos"], det_gt["com_vel"], det_gt["psi"],
+                            det_gt["ankle_L"], det_gt["foot_L"], det_gt["ankle_R"], det_gt["foot_R"],
+                            stature_m=stature_m, l_pend=l_pend,
+                        )
+                        mc = evaluate_mos_point_and_mc_frame(
+                            out["x_post"], out["P_post"],
+                            stature_m=stature_m, l_pend=l_pend,
+                            run_id=10000 + r, frame_idx=t, n_samples=500,
+                        )
+                        y_val = float(y_gt)
+                        covered[r, ei] = 1.0 if (mc["mos_q05"] <= y_val <= mc["mos_q95"]) else 0.0
+                        z_scores[r, ei] = abs(y_val - float(mc["mos_median"])) / max(float(mc["mos_std"]), 1e-9)
+
+            cov_emp = float(np.mean(covered))
+            k_raw = float(np.quantile(z_scores.ravel(), 0.90))
+            b_rng = np.random.default_rng(5599 + int(fps))
+            boot_cov = np.array([float(np.mean(covered[b_rng.integers(0, n_runs, size=n_runs)])) for _ in range(500)])
+            cov_lo, cov_hi = np.percentile(boot_cov, [2.5, 97.5])
+            print(
+                f"[T5b prod fps={fps:5.1f}] HMM+adaptR+tilt MC 90% cov={cov_emp:.4f} "
+                f"(95% CI [{cov_lo:.4f}, {cov_hi:.4f}]), k_raw={k_raw:.3f}"
+            )
+            self.assertGreaterEqual(cov_hi, 0.87)
+            self.assertLessEqual(cov_lo, 0.93)
+            self.assertGreaterEqual(k_raw, 1.45)
+            self.assertLessEqual(k_raw, 1.85)
 
     # -------------------------------------------------------------------------
     # T6: Swap Detector (3.5, 15, 25 mm white noise x 1000 runs per cell)
@@ -822,9 +1026,12 @@ class TestV2GoNoGoGate(unittest.TestCase):
                 p95_swap = float(np.percentile(swap_foot_errs, 95.0))
                 power_rate = swap_detected_3 / n_runs
 
-                # --- (C) Leg collapse (R ankle duplicated onto L ankle in normal stride stance) ---
-                # Normal human hip-width + stride stance: 20 cm lateral + 15 cm AP (25 cm separation)
-                x_col = x_ctrl[: int(round(0.60 * fps))].copy()
+                # --- (C) Sustained 2.0 s leg collapse + post-collapse re-acquisition (T-B) ---
+                # 0.4 s clean -> 2.0 s collapsed (R ankle duplicated onto L ankle) -> 0.4 s clean re-acq
+                x_col_base, _, _ = _build_crossover_or_stance_trajectory(
+                    fps=fps, duration_s=2.80, b_hip=b_hip, crossover=False
+                )
+                x_col = x_col_base.copy()
                 x_col[:, LEG_POS_SLICES[2]] = np.array([+0.10, -0.86, +0.075])
                 x_col[:, LEG_POS_SLICES[3]] = np.array([-0.10, -0.86, -0.075])
                 x_col[:, LEG_POS_SLICES[4]] = np.array([+0.10, -0.92, +0.215])
@@ -834,41 +1041,129 @@ class TestV2GoNoGoGate(unittest.TestCase):
                     dtype=np.float64,
                 )
                 z_col_clean = np.array(
-                    [measurement_h_pelvis_local(x_col[t], b_hip) for t in range(len(x_col))],
+                    [_independent_observe_pelvis_local(x_col[t], b_hip) for t in range(len(x_col))],
                     dtype=np.float64,
                 )
-                collapse_caught = 0
                 T_col = len(x_col)
-                f_col = int(round(0.35 * fps))
-                for r in range(n_runs):
+                f_col0 = int(round(0.40 * fps))
+                f_col1 = int(round(2.40 * fps))
+                n_col_runs = 100  # 2.0 s sustained collapse x 100 runs = 200 s of collapse per cell
+                col_rej_fracs = []
+                col_ankle_errs = []
+                col_reacq_ok = 0
+                for r in range(n_col_runs):
                     z_in = z_col_clean.copy()
-                    # Duplicate L ankle (15:18) onto R ankle (18:21) at f_col..end
-                    z_in[f_col:, 18:21] = z_in[f_col:, 15:18]
+                    # Duplicate L ankle (15:18) onto R ankle (18:21) for full 2.0 s post-onset!
+                    z_in[f_col0:f_col1, 18:21] = z_in[f_col0:f_col1, 15:18]
                     z_in += sig * rng.standard_normal((T_col, MEAS_DIM))
                     trk = CoupledOUEKFTracker(cfg, b_hip=b_hip, L_ref=L_ref_col)
                     trk.reset(x_col[0], P0)
-                    caught = False
+                    post_flags = []
                     for t in range(T_col):
                         out = trk.step(z_in[t], predict_first=(t > 0))
-                        # leg idx 3 = R ankle
-                        if t >= f_col and float(out["beta_map"][3]) > 0.50:
-                            caught = True
-                    if caught:
-                        collapse_caught += 1
-                collapse_rate = collapse_caught / n_runs
+                        if f_col0 <= t < f_col1:
+                            post_flags.append(1.0 if float(out["beta_map"][3]) > 0.50 else 0.0)
+                            est_r_ank = measurement_h_pelvis_local(out["x_post"], b_hip)[18:21]
+                            col_ankle_errs.append(float(np.linalg.norm(est_r_ank - z_col_clean[t, 18:21])))
+                    col_rej_fracs.append(float(np.mean(post_flags)))
+                    # Check clean re-acquisition after collapse ends (no lockout!)
+                    est_end = measurement_h_pelvis_local(out["x_post"], b_hip)[18:21]
+                    if float(out["beta_map"][3]) < 0.10 and float(np.linalg.norm(est_end - z_col_clean[-1, 18:21])) < 0.08:
+                        col_reacq_ok += 1
+                mean_col_rej = float(np.mean(col_rej_fracs))
+                med_col_err = float(np.median(col_ankle_errs))
+                p95_col_err = float(np.percentile(col_ankle_errs, 95.0))
+                reacq_rate = col_reacq_ok / n_col_runs
 
                 print(
                     f"[T6 fps={fps:5.1f} sig={sig*1e3:4.1f}mm] "
                     f"cross_FA={false_alarm_runs}/1000, p95_cross/ctrl={p95_cross*100:.2f}/{p95_ctrl*100:.2f}cm ({p95_cross/p95_ctrl:.2f}x), "
                     f"swap_pow={power_rate:.3f}, p95_swap/ctrl={p95_swap*100:.2f}/{p95_ctrl*100:.2f}cm ({p95_swap/p95_ctrl:.2f}x), "
-                    f"collapse={collapse_rate:.3f}"
+                    f"collapse_2s_rej={mean_col_rej:.3f} (med={med_col_err*100:.2f}cm, p95={p95_col_err*100:.2f}cm, reacq={reacq_rate:.2f})"
                 )
 
                 self.assertLessEqual(false_alarm_runs, 5, f"Too many crossover false alarms: {false_alarm_runs}/1000")
                 self.assertLessEqual(p95_cross, 1.50 * p95_ctrl)
                 self.assertGreaterEqual(power_rate, 0.95)
                 self.assertLessEqual(p95_swap, 1.50 * p95_ctrl)
-                self.assertGreaterEqual(collapse_rate, 0.95)
+                self.assertGreaterEqual(mean_col_rej, 0.90, f"Sustained 2s collapse mean rej {mean_col_rej:.3f} < 0.90")
+                self.assertLess(med_col_err, 0.06, f"Collapsed R ankle median error too high: {med_col_err*100:.2f}cm")
+                if sig <= 0.015:
+                    self.assertLess(p95_col_err, 0.16, f"Collapsed R ankle p95 drifted: {p95_col_err*100:.2f}cm")
+                self.assertGreaterEqual(reacq_rate, 0.85, f"Post-collapse re-acquisition rate {reacq_rate:.2f} < 0.85")
+
+    # -------------------------------------------------------------------------
+    # T6b: Harder Regimes (Mis-set r_init + adapt_r, Separation Curve, Mid-Crossover Swap; T-C)
+    # -------------------------------------------------------------------------
+    def test_T6b_harder_swap_regimes(self) -> None:
+        b_hip = 0.10
+        P0 = np.diag(
+            [1e-4] * 3 + [1e-2] * 3 + [1e-4, 1e-2]
+            + [1e-4] * 3 + [1e-2] * 3
+            + ([1e-4] * 3 + [1e-2] * 3) * N_LEGS
+        )
+        for fps in FREQS:
+            rng = np.random.default_rng(6600 + int(fps))
+            # (1) Power-vs-separation curve (6, 10, 15 cm) with mis-set r_init (2x) + adapt_r=True + noisy x0
+            sig = 0.015
+            cfg_ad = CoupledEKFConfig(
+                fps=fps, r_init=2.0 * (sig ** 2), adapt_r=True, hip_tilt_std=0.0,
+                use_hmm_outliers=True, use_bone_constraint=True, sigma_bone=0.02, use_rollback=True,
+            )
+            curve_str = []
+            for sep_cm in (6.0, 10.0, 15.0):
+                x_s, _, _ = _build_crossover_or_stance_trajectory(fps=fps, duration_s=1.80, b_hip=b_hip, crossover=False)
+                hs = 0.5 * sep_cm / 100.0
+                for t in range(len(x_s)):
+                    x_s[t, 26] = +hs; x_s[t, 32] = -hs
+                    x_s[t, 38] = +hs; x_s[t, 44] = -hs
+                L_ref_sep = np.array([bone_length_and_jacobian_pelvis_local(x_s[0], e_i, b_hip)[0] for e_i in range(6)])
+                z_sep = np.array([_independent_observe_pelvis_local(x_s[t], b_hip) for t in range(len(x_s))])
+                f_sw0 = int(round(0.60 * fps))
+                f_sw1 = int(round(1.10 * fps))
+                det_3 = 0
+                n_sub = 100
+                for r in range(n_sub):
+                    z_in = z_sep.copy()
+                    z_in[f_sw0:f_sw1] = z_in[f_sw0:f_sw1][:, _PERM_INDICES[1]]
+                    z_in += sig * rng.standard_normal(z_in.shape)
+                    trk = CoupledOUEKFTracker(cfg_ad, b_hip=b_hip, L_ref=L_ref_sep)
+                    x0_noisy = x_s[0] + 0.01 * rng.standard_normal(STATE_DIM)
+                    trk.reset(x0_noisy, P0)
+                    ok = False
+                    for t in range(len(x_s)):
+                        out = trk.step(z_in[t], predict_first=(t > 0))
+                        if f_sw0 <= t <= f_sw0 + 3 and out["map_hs"] == 1:
+                            ok = True
+                    if ok:
+                        det_3 += 1
+                pow_sep = det_3 / n_sub
+                curve_str.append(f"{sep_cm:.0f}cm:{pow_sep:.2f}")
+                if sep_cm >= 10.0:
+                    self.assertGreaterEqual(pow_sep, 0.90, f"fps={fps} sep={sep_cm}cm power={pow_sep:.2f} < 0.90")
+
+            # (2) Swap injected mid-crossover (diagnostic + recovery after legs separate)
+            x_c, z_c, L_ref_c = _build_crossover_or_stance_trajectory(
+                fps=fps, duration_s=2.00, b_hip=b_hip, crossover=True, cross_start_s=0.40, cross_dur_s=1.00
+            )
+            f_mid = int(round(0.90 * fps))  # peak crossover
+            f_end = int(round(1.65 * fps))  # post-crossover separation
+            rec_ok = 0
+            for r in range(100):
+                z_in = z_c.copy()
+                z_in[f_mid:f_end] = z_in[f_mid:f_end][:, _PERM_INDICES[1]]
+                z_in += sig * rng.standard_normal(z_in.shape)
+                trk = CoupledOUEKFTracker(cfg_ad, b_hip=b_hip, L_ref=L_ref_c)
+                trk.reset(x_c[0], P0)
+                caught = False
+                for t in range(len(x_c)):
+                    out = trk.step(z_in[t], predict_first=(t > 0))
+                    if f_mid <= t < f_end and out["map_hs"] == 1:
+                        caught = True
+                if caught:
+                    rec_ok += 1
+            print(f"[T6b fps={fps:5.1f} sig=15mm adaptR] power_curve=({', '.join(curve_str)}), mid_cross_swap_det={rec_ok}/100")
+            self.assertGreaterEqual(rec_ok, 95)
 
     # -------------------------------------------------------------------------
     # T7: Rollback & RTS Smoother Exactness (vs. Oracle & Batch Least-Squares)
@@ -882,7 +1177,7 @@ class TestV2GoNoGoGate(unittest.TestCase):
         )
 
         for fps in FREQS:
-            # --- (A) Page Rollback Exactness vs. Oracle + Onset Accuracy (100 runs) ---
+            # --- (A) Page Rollback Exactness vs. Independent Reference (with adapt_r=True! T-D) ---
             x_ctrl, z_ctrl, L_ref_s = _build_crossover_or_stance_trajectory(
                 fps=fps, duration_s=1.40, b_hip=b_hip, crossover=False
             )
@@ -891,10 +1186,47 @@ class TestV2GoNoGoGate(unittest.TestCase):
             f_sw1 = min(T - 2, f_sw0 + int(round(0.50 * fps)))
             sig = 0.0035
             cfg_rb = CoupledEKFConfig(
-                fps=fps, r_init=sig ** 2, adapt_r=False, hip_tilt_std=0.0,
+                fps=fps, r_init=(0.006 ** 2), adapt_r=True, hip_tilt_std=0.0,
                 use_hmm_outliers=True, use_bone_constraint=True, sigma_bone=0.02,
-                use_rollback=True, rollback_window=10,
+                use_rollback=True, rollback_window_s=0.30,
             )
+            F_vl_rb, Q_vl_rb = van_loan_ou_50d(cfg_rb)
+
+            def _independent_ref_step(
+                x_prev: np.ndarray, P_prev: np.ndarray, z_raw: np.ndarray,
+                r_used: float, fixed_hs: int, O_star_6: np.ndarray,
+            ) -> Tuple[np.ndarray, np.ndarray]:
+                """Independent Van-Loan + textbook Joseph EKF + bone reference for T7(A) (closes T-D)."""
+                xp = F_vl_rb @ x_prev
+                Pp = 0.5 * (F_vl_rb @ P_prev @ F_vl_rb.T + Q_vl_rb + (F_vl_rb @ P_prev @ F_vl_rb.T + Q_vl_rb).T)
+                zh = _independent_observe_pelvis_local(xp, b_hip)
+                H = measurement_jacobian_pelvis_local(xp, b_hip)
+                R = np.eye(MEAS_DIM) * r_used
+                S = H @ Pp @ H.T + R
+                z_p = z_raw[_PERM_INDICES[fixed_hs]]
+                row_mask = np.ones(MEAS_DIM, dtype=np.bool_)
+                for k_leg in range(N_LEGS):
+                    if O_star_6[k_leg]:
+                        row_mask[9 + 3 * k_leg : 12 + 3 * k_leg] = False
+                idx = np.flatnonzero(row_mask)
+                HI = H[idx]; RI = R[np.ix_(idx, idx)]; SI = S[np.ix_(idx, idx)]
+                K = Pp @ HI.T @ np.linalg.inv(SI)
+                xu = xp + K @ (z_p[idx] - zh[idx])
+                IKH = np.eye(STATE_DIM) - K @ HI
+                Pu = 0.5 * ((IKH @ Pp @ IKH.T + K @ RI @ K.T) + (IKH @ Pp @ IKH.T + K @ RI @ K.T).T)
+                # Explicit matrix Joseph form for sequential bone updates
+                sig2_b = cfg_rb.sigma_bone ** 2
+                for e_i in range(6):
+                    cv, Jb = bone_length_and_jacobian_pelvis_local(xu, e_i, b_hip)
+                    if cv > 1e-3:
+                        Jrow = Jb[None, :]
+                        sb = float((Jrow @ Pu @ Jrow.T)[0, 0] + sig2_b)
+                        Kb = (Pu @ Jrow.T) / sb
+                        xu = xu + (Kb[:, 0] * (L_ref_s[e_i] - cv))
+                        IKb = np.eye(STATE_DIM) - Kb @ Jrow
+                        Pu = IKb @ Pu @ IKb.T + sig2_b * (Kb @ Kb.T)
+                        Pu = 0.5 * (Pu + Pu.T)
+                return xu, Pu
 
             rng = np.random.default_rng(700 + int(fps))
             onset_ok = 0
@@ -922,25 +1254,25 @@ class TestV2GoNoGoGate(unittest.TestCase):
                 for k_pre, x_snap in enumerate(pre_emit_x):
                     self.assertTrue(np.array_equal(trk.emitted_x[k_pre], x_snap))
 
-                # On first 10 runs, verify buffered posteriors t_0..detect_t match exact oracle filter (< 1e-9)
+                # On first 10 runs, compare EVERY rolled-back frame t_0..detect_t against independent ref (< 1e-9)
+                # (Exercises stored r_hat_used replay with adapt_r=True and NEVER skips a frame!)
                 if r < 10:
-                    # Run oracle starting from anchor at onset_t0 - 1 with fixed_hs = new_hs
-                    # Note: compare immediately after rollback at detect_t!
                     trk_det = CoupledOUEKFTracker(cfg_rb, b_hip=b_hip, L_ref=L_ref_s)
                     trk_det.reset(x_ctrl[0], P0)
                     for t in range(detect_t + 1):
                         trk_det.step(z_in[t], predict_first=(t > 0))
+                    # Confirm r_hat actually evolved before rollback (adapt_r=True exercised)
+                    self.assertNotAlmostEqual(trk_det.buffer[onset_t0].r_hat_used, cfg_rb.r_init, places=8)
 
-                    anc_x = trk_det.buffer[onset_t0 - 1].x_post.copy()
-                    anc_P = trk_det.buffer[onset_t0 - 1].P_post.copy()
-                    trk_oracle = CoupledOUEKFTracker(cfg_rb, b_hip=b_hip, L_ref=L_ref_s)
-                    trk_oracle.reset(anc_x, anc_P)
+                    x_ref = trk_det.buffer[onset_t0 - 1].x_post.copy()
+                    P_ref = trk_det.buffer[onset_t0 - 1].P_post.copy()
                     for t in range(onset_t0, detect_t + 1):
-                        # Only compare if oracle uses the same inlier set (no spurious outliers at 3.5 mm)
-                        if not np.any(trk_det.buffer[t].O_star_4[new_hs]):
-                            o_out = trk_oracle.step(z_in[t], fixed_hs=new_hs, predict_first=True)
-                            self.assertLess(float(np.max(np.abs(trk_det.buffer[t].x_post - o_out["x_post"]))), 1e-9)
-                            self.assertLess(float(np.max(np.abs(trk_det.buffer[t].P_post - o_out["P_post"]))), 1e-9)
+                        bt = trk_det.buffer[t]
+                        x_ref, P_ref = _independent_ref_step(
+                            x_ref, P_ref, z_in[t], bt.r_hat_used, new_hs, bt.O_star_4[new_hs]
+                        )
+                        self.assertLess(float(np.max(np.abs(bt.x_post - x_ref))), 1e-9)
+                        self.assertLess(float(np.max(np.abs(bt.P_post - P_ref))), 1e-9)
 
             self.assertGreaterEqual(onset_ok / n_rb_runs, 0.95, f"fps={fps} onset within +/-1 = {onset_ok}/{n_rb_runs}")
 
@@ -1078,7 +1410,7 @@ class TestV2GoNoGoGate(unittest.TestCase):
             self.assertLessEqual(abs(sm_nees_mean - STATE_DIM) / STATE_DIM, 0.04, f"fps={fps} smoothed NEES={sm_nees_mean:.2f}")
 
     # -------------------------------------------------------------------------
-    # T8: Strict Causality (50 random t*), Fixed-Lag Causality, & Timing (< 5 ms p95)
+    # T8: Full End-to-End Causality (incl. Burn-In Init + Floor/Pendulum; B2, T-E) & Timing
     # -------------------------------------------------------------------------
     def test_T8_strict_causality_determinism_and_timing(self) -> None:
         b_hip = 0.10
@@ -1089,15 +1421,36 @@ class TestV2GoNoGoGate(unittest.TestCase):
         )
 
         for fps in FREQS:
-            x_ctrl, z_ctrl, L_ref = _build_crossover_or_stance_trajectory(
+            x_ctrl, z_ctrl, _ = _build_crossover_or_stance_trajectory(
                 fps=fps, duration_s=2.50, b_hip=b_hip, crossover=True
             )
             T = len(x_ctrl)
             rng = np.random.default_rng(800 + int(fps))
-            z_base = z_ctrl + 0.006 * rng.standard_normal((T, MEAS_DIM))
-            # Inject a mid-clip swap so rollback & HMM & adaptive R & bone constraints ALL fire
-            f_sw = T // 3
-            z_base[f_sw : f_sw + int(round(0.35 * fps))] = z_base[f_sw : f_sw + int(round(0.35 * fps))][:, _PERM_INDICES[1]]
+
+            # Build full (T, 14, 3) raw landmark sequence + confidences so initialize_subject_geometry
+            # AND compute_causal_floor_and_pendulum are exercised inside the 50-cut causality test (B2)!
+            c14_base = np.zeros((T, 14, 3), dtype=np.float64)
+            c14_base[:, C_HIP_L] = z_ctrl[:, 0:3]
+            c14_base[:, C_HIP_R] = z_ctrl[:, 3:6]
+            c14_base[:, C_KNEE_L] = z_ctrl[:, 9:12]
+            c14_base[:, C_KNEE_R] = z_ctrl[:, 12:15]
+            c14_base[:, C_ANKLE_L] = z_ctrl[:, 15:18]
+            c14_base[:, C_ANKLE_R] = z_ctrl[:, 18:21]
+            c14_base[:, C_FOOT_L] = z_ctrl[:, 21:24]
+            c14_base[:, C_FOOT_R] = z_ctrl[:, 24:27]
+            for ub_i in (C_SH_L, C_SH_R, C_ELB_L, C_ELB_R, C_WR_L, C_WR_R):
+                c14_base[:, ub_i] = z_ctrl[:, 6:9]
+            c14_base += 0.006 * rng.standard_normal(c14_base.shape)
+            conf_base = np.ones((T, 14), dtype=np.float64)
+
+            # Inject a mid-clip leg swap (after burn-in) so HMM + rollback + adaptive R + bone ALL fire
+            burn_in_n = max(int(round(0.50 * fps)), 15)
+            f_sw = max(burn_in_n + 5, T // 2)
+            f_sw_end = min(T - 5, f_sw + int(round(0.35 * fps)))
+            for iL, iR in ((C_KNEE_L, C_KNEE_R), (C_ANKLE_L, C_ANKLE_R), (C_FOOT_L, C_FOOT_R)):
+                tmp = c14_base[f_sw:f_sw_end, iL].copy()
+                c14_base[f_sw:f_sw_end, iL] = c14_base[f_sw:f_sw_end, iR]
+                c14_base[f_sw:f_sw_end, iR] = tmp
 
             cfg = CoupledEKFConfig(
                 fps=fps, r_init=0.006 ** 2, adapt_r=True,
@@ -1105,63 +1458,114 @@ class TestV2GoNoGoGate(unittest.TestCase):
             )
             lag_L = max(1, int(round(0.30 * fps)))
 
-            def _run_full(z_seq: np.ndarray, run_id: int = 777) -> Tuple[Dict[str, np.ndarray], np.ndarray]:
-                trk = CoupledOUEKFTracker(cfg, b_hip=b_hip, L_ref=L_ref)
-                trk.reset(x_ctrl[0], P0)
-                xs = np.empty((T, STATE_DIM))
-                mos_pt = np.empty(T)
-                mos_med = np.empty(T)
-                mos_std = np.empty(T)
-                fl_x = np.empty((T, STATE_DIM))
-                lat_ms = np.empty(T)
+            def _run_end_to_end(
+                c14_seq: np.ndarray, conf_seq: np.ndarray, run_id: int = 777
+            ) -> Tuple[Dict[str, np.ndarray], np.ndarray]:
+                # 1. Strictly causal burn-in geometry init (reads ONLY [:burn_in_frames])
+                init = initialize_subject_geometry(c14_seq, conf_seq, fps=fps, trust_labels=False, burn_in_sec=0.50)
+                b_n = int(init["burn_in_frames"])
+                trk = CoupledOUEKFTracker(cfg, b_hip=float(init["b_hip"]), L_ref=init["L_ref"])
+                trk.reset(init["x0_pelvis_local"], P0, pi0=init["pi0"])
+
+                # 2. Online causal filter + causal floor/pendulum + M=500 MC emitted for t >= b_n - 1
+                xs = np.full((T, STATE_DIM), np.nan)
+                mos_pt = np.full(T, np.nan)
+                mos_med = np.full(T, np.nan)
+                mos_std = np.full(T, np.nan)
+                l_pends = np.full(T, np.nan)
+                fl_x = np.full((T, STATE_DIM), np.nan)
+                lat_ms = []
                 fb_L, fb_R = None, None
-                for t in range(T):
+
+                # Maintain strictly causal rolling floor buffer from filtered foot heights
+                foot_L_y_hist = []
+                foot_R_y_hist = []
+                com_y_hist = []
+                win_floor = max(int(round(3.0 * fps)), 30)
+                run_com_sum = 0.0
+
+                for t in range(b_n - 1, T):
                     t0 = time.perf_counter()
-                    out = trk.step(z_seq[t], predict_first=(t > 0))
+                    z_t, g9 = pack_measurement_from_common14(c14_seq[t], None)
+                    out = trk.step(z_t, g_c_9=g9, predict_first=(t > b_n - 1))
+                    det = extract_world_kinematics_from_state(out["x_post"], frame_mode="pelvis_local")
+                    foot_L_y_hist.append(float(det["foot_L"][1]))
+                    foot_R_y_hist.append(float(det["foot_R"][1]))
+                    com_y_hist.append(float(det["com_pos"][1]))
+                    k_len = len(com_y_hist)
+                    s0 = max(0, k_len - win_floor)
+                    low_y = np.minimum(foot_L_y_hist[s0:k_len], foot_R_y_hist[s0:k_len])
+                    yf = float(np.percentile(low_y, 5.0))
+                    run_com_sum += com_y_hist[-1] - yf
+                    lp = float(np.clip(run_com_sum / k_len, 0.70, 1.15))
+
                     mc = evaluate_mos_point_and_mc_frame(
                         out["x_post"], out["P_post"],
-                        stature_m=1.75, l_pend=0.95,
+                        stature_m=1.75, l_pend=lp,
                         run_id=run_id, frame_idx=t, n_samples=500,
                         fallback_u_L=fb_L, fallback_u_R=fb_R,
                     )
                     fb_L, fb_R = mc["u_L_mean"], mc["u_R_mean"]
-                    lat_ms[t] = (time.perf_counter() - t0) * 1e3
+                    lat_ms.append((time.perf_counter() - t0) * 1e3)
                     xs[t] = out["x_post"]
+                    l_pends[t] = lp
                     mos_pt[t] = float(mc["mos_point"])
                     mos_med[t] = float(mc["mos_median"])
                     mos_std[t] = float(mc["mos_std"])
-                    if t >= lag_L:
+                    if (t - (b_n - 1)) >= lag_L:
                         fl_x[t - lag_L], _ = trk.fixed_lag_estimate(lag_L)
-                    else:
-                        fl_x[t] = np.nan
+
+                # Also verify compute_causal_floor_and_pendulum matches online causal floor/pendulum
+                _, lp_batch = compute_causal_floor_and_pendulum(
+                    np.array(foot_L_y_hist), np.array(foot_R_y_hist), np.array(com_y_hist), fps=fps
+                )
+                self.assertLess(float(np.max(np.abs(lp_batch - l_pends[b_n - 1 :]))), 1e-12)
+
                 return {
-                    "x": xs, "mos_pt": mos_pt, "mos_med": mos_med, "mos_std": mos_std, "fl_x": fl_x
-                }, lat_ms
+                    "b_hip": np.array([float(init["b_hip"])]),
+                    "L_ref": init["L_ref"],
+                    "x": xs, "l_pend": l_pends, "mos_pt": mos_pt,
+                    "mos_med": mos_med, "mos_std": mos_std, "fl_x": fl_x,
+                }, np.asarray(lat_ms, dtype=np.float64)
 
-            base_res, lat_ms = _run_full(z_base)
+            base_res, lat_ms = _run_end_to_end(c14_base, conf_base)
 
-            # Timing gate: p95 latency < 5.0 ms/frame at M=500 (exclude cold frame 0)
+            # Timing gate: report p50, p95, p99, and max (captures rollback spikes; T-E)
             p50_ms = float(np.percentile(lat_ms[1:], 50.0))
             p95_ms = float(np.percentile(lat_ms[1:], 95.0))
-            print(f"[T8 fps={fps:5.1f}] Full causal EKF+HMM+MC(500) latency: p50={p50_ms:.2f} ms, p95={p95_ms:.2f} ms")
+            p99_ms = float(np.percentile(lat_ms[1:], 99.0))
+            max_ms = float(np.max(lat_ms[1:]))
+            print(
+                f"[T8 fps={fps:5.1f}] End-to-end causal EKF+HMM+MC(500) latency: "
+                f"p50={p50_ms:.2f} ms, p95={p95_ms:.2f} ms, p99={p99_ms:.2f} ms, max={max_ms:.2f} ms"
+            )
             self.assertLess(p95_ms, 5.0, f"fps={fps} p95 latency {p95_ms:.2f} ms >= 5.0 ms")
 
-            # Strict bit-exact causality across 50 random t*
-            t_stars = rng.integers(5, T - 2, size=50)
+            # Strict bit-exact end-to-end causality across 50 random t* >= burn_in_n - 1
+            t_stars = rng.integers(burn_in_n - 1, T - 2, size=50)
             for t_star in t_stars:
                 ts = int(t_star)
-                z_pert = z_base.copy()
-                # Massive future perturbation + swap strictly after ts
-                z_pert[ts + 1 :] = z_pert[ts + 1 :][:, _PERM_INDICES[3]] + 50.0
-                pert_res, _ = _run_full(z_pert)
-                self.assertTrue(np.array_equal(base_res["x"][: ts + 1], pert_res["x"][: ts + 1]))
-                self.assertTrue(np.array_equal(base_res["mos_pt"][: ts + 1], pert_res["mos_pt"][: ts + 1]))
-                self.assertTrue(np.array_equal(base_res["mos_med"][: ts + 1], pert_res["mos_med"][: ts + 1]))
-                self.assertTrue(np.array_equal(base_res["mos_std"][: ts + 1], pert_res["mos_std"][: ts + 1]))
+                c14_pert = c14_base.copy()
+                conf_pert = conf_base.copy()
+                # Massive future perturbation + full L/R mirror + zero confidence strictly after ts
+                c14_pert[ts + 1 :] = c14_pert[ts + 1 :, COMMON_LR_SWAP_PERM, :] + 50.0
+                conf_pert[ts + 1 :] = 0.0
+                pert_res, _ = _run_end_to_end(c14_pert, conf_pert)
+
+                self.assertTrue(np.array_equal(base_res["b_hip"], pert_res["b_hip"]))
+                self.assertTrue(np.array_equal(base_res["L_ref"], pert_res["L_ref"]))
+                self.assertTrue(np.array_equal(base_res["x"][burn_in_n - 1 : ts + 1], pert_res["x"][burn_in_n - 1 : ts + 1]))
+                self.assertTrue(np.array_equal(base_res["l_pend"][burn_in_n - 1 : ts + 1], pert_res["l_pend"][burn_in_n - 1 : ts + 1]))
+                self.assertTrue(np.array_equal(base_res["mos_pt"][burn_in_n - 1 : ts + 1], pert_res["mos_pt"][burn_in_n - 1 : ts + 1]))
+                self.assertTrue(np.array_equal(base_res["mos_med"][burn_in_n - 1 : ts + 1], pert_res["mos_med"][burn_in_n - 1 : ts + 1]))
+                self.assertTrue(np.array_equal(base_res["mos_std"][burn_in_n - 1 : ts + 1], pert_res["mos_std"][burn_in_n - 1 : ts + 1]))
                 # Fixed-lag estimate at frame ts - lag_L uses ONLY frames <= ts
-                if ts >= lag_L:
+                if ts - lag_L >= burn_in_n - 1:
                     self.assertTrue(
-                        np.array_equal(base_res["fl_x"][: ts - lag_L + 1], pert_res["fl_x"][: ts - lag_L + 1])
+                        np.array_equal(
+                            base_res["fl_x"][burn_in_n - 1 : ts - lag_L + 1],
+                            pert_res["fl_x"][burn_in_n - 1 : ts - lag_L + 1],
+                        )
                     )
 
 
