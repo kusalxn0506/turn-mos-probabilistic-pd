@@ -683,12 +683,18 @@ def zero_phase_butter_effective(
     single_pass_order: int = 2,
 ) -> np.ndarray:
     """
-    Zero-phase Butterworth low-pass correcting for double-pass cutoff shrinkage:
-    For 2nd-order butter + filtfilt (effective 4th order), f_design = f_eff / 0.80219.
+    Zero-phase Butterworth low-pass correcting for double-pass cutoff shrinkage
+    in the bilinear prewarped frequency domain:
+        Omega_eff = tan(pi * f_eff / fps)
+        Omega_design = Omega_eff / (2^(1/2) - 1)^(1 / (2*N))
+        f_design = (fps / pi) * arctan(Omega_design)
+    Hits exact effective -3 dB cutoff at both 30 Hz and 100 Hz.
     """
-    # Exact correction factor for 2nd-order dual-pass Butterworth: (2^(1/2) - 1)^(1/4) = 0.802192
-    c_factor = (2.0 ** (1.0 / 2.0) - 1.0) ** (1.0 / (2.0 * single_pass_order))
-    f_design = min(effective_cutoff_hz / c_factor, 0.49 * fps)
+    c_factor = (2.0 ** 0.5 - 1.0) ** (1.0 / (2.0 * single_pass_order))
+    f_eff = min(effective_cutoff_hz, 0.48 * fps)
+    omega_eff = float(np.tan(np.pi * f_eff / fps))
+    omega_design = omega_eff / c_factor
+    f_design = min(float((fps / np.pi) * np.arctan(omega_design)), 0.49 * fps)
     b, a = butter(single_pass_order, f_design / (0.5 * fps), btype="low")
     padlen = min(3 * max(len(a), len(b)), x.shape[0] - 1)
     if x.shape[0] <= 4:
