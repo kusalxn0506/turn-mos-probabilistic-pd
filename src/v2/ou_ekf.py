@@ -130,6 +130,15 @@ def _build_outlier_tables() -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndar
 
 
 _PERM_INDICES = _build_perm_indices()
+_PERM_G9 = np.array(
+    [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8],  # (0, 0)
+        [0, 1, 2, 4, 3, 6, 5, 8, 7],  # (0, 1) legs swapped
+        [1, 0, 2, 3, 4, 5, 6, 7, 8],  # (1, 0) hips swapped
+        [1, 0, 2, 4, 3, 6, 5, 8, 7],  # (1, 1) whole-body mirror
+    ],
+    dtype=np.int64,
+)
 (
     _OUT_MASKS,
     _OUT_COUNTS,
@@ -946,7 +955,7 @@ class CoupledOUEKFTracker:
         P_pred = 0.5 * (P_pred + P_pred.T)
 
         z_hat, H = self._h_and_H(x_pred)
-        r_diag = self._build_R_diag(r_hat_used, g_c_9)
+        r_diag = self._build_R_diag(r_hat_used, g_c_9)[_PERM_INDICES[fixed_hs]]
         S = H @ P_pred @ H.T
         S[np.arange(MEAS_DIM), np.arange(MEAS_DIM)] += r_diag
         S = 0.5 * (S + S.T)
@@ -998,11 +1007,39 @@ class CoupledOUEKFTracker:
             P_pred = self.P.copy()
 
         z_hat, H = self._h_and_H(x_pred)
-        r_diag = self._build_R_diag(r_hat_used, g9)
+        r_diag_0 = self._build_R_diag(r_hat_used, g9)
+        r_diag_4 = r_diag_0[_PERM_INDICES]  # (4, 27): permutes g(c) alongside z_t for each (h, s)!
         HP = H @ P_pred
-        S = HP @ H.T
-        S[np.arange(MEAS_DIM), np.arange(MEAS_DIM)] += r_diag
-        S = 0.5 * (S + S.T)
+        S_base = HP @ H.T
+        S_base = 0.5 * (S_base + S_base.T)
+
+        # Build per-hypothesis S_4 only as needed (1 unique S when g9 is L/R symmetric!)
+        hip_sym = g9[0] == g9[1]
+        leg_sym = (g9[3] == g9[4]) and (g9[5] == g9[6]) and (g9[7] == g9[8])
+        diag_idx = np.arange(MEAS_DIM)
+        S_0 = S_base.copy()
+        S_0[diag_idx, diag_idx] += r_diag_4[0]
+        if hip_sym and leg_sym:
+            S_4 = [S_0, S_0, S_0, S_0]
+            unique_groups = [(S_0, [0, 1, 2, 3])]
+        elif hip_sym and (not leg_sym):
+            S_1 = S_base.copy()
+            S_1[diag_idx, diag_idx] += r_diag_4[1]
+            S_4 = [S_0, S_1, S_0, S_1]
+            unique_groups = [(S_0, [0, 2]), (S_1, [1, 3])]
+        elif (not hip_sym) and leg_sym:
+            S_2 = S_base.copy()
+            S_2[diag_idx, diag_idx] += r_diag_4[2]
+            S_4 = [S_0, S_0, S_2, S_2]
+            unique_groups = [(S_0, [0, 1]), (S_2, [2, 3])]
+        else:
+            S_4 = []
+            unique_groups = []
+            for hs_i in range(4):
+                Si = S_base.copy()
+                Si[diag_idx, diag_idx] += r_diag_4[hs_i]
+                S_4.append(Si)
+                unique_groups.append((Si, [hs_i]))
 
         # 4 label-permuted residuals E_4: shape (4, 27)
         E_4 = z_t[_PERM_INDICES] - z_hat[None, :]
@@ -1018,14 +1055,15 @@ class CoupledOUEKFTracker:
             O_star_4 = np.zeros((4, N_LEGS), dtype=np.bool_)
             log_lik_4 = np.zeros(4, dtype=np.float64)
 
-            L_full = np.linalg.cholesky(S)
+            S_use = S_4[hs_use]
+            L_full = np.linalg.cholesky(S_use)
             y_full = np.linalg.solve(L_full, E_4[hs_use])
             nis_val = float(y_full @ y_full)
             logdet_half = float(np.sum(np.log(np.diag(L_full))))
             log_lik_4[hs_use] = -0.5 * MEAS_DIM * _LOG_2PI - logdet_half - 0.5 * nis_val
 
             x_post, P_post = self._joseph_update_subset(
-                x_pred, P_pred, H, S, r_diag, E_4[hs_use], _ROW_INLIER[0]
+                x_pred, P_pred, H, S_use, r_diag_4[hs_use], E_4[hs_use], _ROW_INLIER[0]
             )
             cur_map_hs = hs_use
         else:
@@ -1066,23 +1104,22 @@ class CoupledOUEKFTracker:
                     log_1me_k[k],
                 )
 
-            # Batched Cholesky over ONLY the 64 unique outlier-masked covariances!
-            S_batch = S[None, :, :] * _MASK_MAT + _DIAG_PAD  # (64, 27, 27)
-            L_batch = np.linalg.cholesky(S_batch)            # (64, 27, 27)
-            logdet_half_64 = np.sum(
-                np.log(np.diagonal(L_batch, axis1=1, axis2=2)), axis=1
-            )  # (64,)
-
-            # Solve all 4 label permutations against all 64 Cholesky factors in one call
-            E_batch = E_4.T[None, :, :] * _ROW_INLIER[:, :, None]  # (64, 27, 4)
-            Y_batch = np.linalg.solve(L_batch, E_batch)            # (64, 27, 4)
-            quad_64x4 = np.sum(Y_batch * Y_batch, axis=1)          # (64, 4)
-
-            log_lik_64x4 = (
-                prior_log_64[:, None]
-                - logdet_half_64[:, None]
-                - 0.5 * quad_64x4
-            )  # (64, 4)
+            # Batched Cholesky per unique S group (1 group if symmetric, <=4 if asymmetric g9)
+            log_lik_64x4 = np.empty((64, 4), dtype=np.float64)
+            quad_0_4 = np.empty(4, dtype=np.float64)
+            for S_grp, hs_list in unique_groups:
+                S_batch = S_grp[None, :, :] * _MASK_MAT + _DIAG_PAD  # (64, 27, 27)
+                L_batch = np.linalg.cholesky(S_batch)                # (64, 27, 27)
+                logdet_half_64 = np.sum(
+                    np.log(np.diagonal(L_batch, axis1=1, axis2=2)), axis=1
+                )  # (64,)
+                E_sub = E_4[hs_list].T[None, :, :] * _ROW_INLIER[:, :, None]  # (64, 27, G)
+                Y_sub = np.linalg.solve(L_batch, E_sub)
+                quad_sub = np.sum(Y_sub * Y_sub, axis=1)             # (64, G)
+                ll_sub = prior_log_64[:, None] - logdet_half_64[:, None] - 0.5 * quad_sub
+                for col_i, hs_i in enumerate(hs_list):
+                    log_lik_64x4[:, hs_i] = ll_sub[:, col_i]
+                    quad_0_4[hs_i] = float(quad_sub[0, col_i])
 
             # Exact marginal log-likelihood per (h, s): log sum_O l_{hs, O}
             max_per_hs = np.max(log_lik_64x4, axis=0)              # (4,)
@@ -1104,7 +1141,7 @@ class CoupledOUEKFTracker:
             pi_post /= np.sum(pi_post)
 
             cur_map_hs = int(np.argmax(pi_post))
-            nis_val = float(quad_64x4[0, cur_map_hs])
+            nis_val = float(quad_0_4[cur_map_hs])
 
             # --------------------------------------------------------------
             # Step 4 & 5: Per-Hypothesis Joseph Update + Moment-Matching Collapse
@@ -1120,7 +1157,7 @@ class CoupledOUEKFTracker:
             for hs in active:
                 mask_idx = int(np.sum(O_star_4[hs].astype(np.int64) * _BIT_POWERS))
                 x_hs, P_hs = self._joseph_update_subset(
-                    x_pred, P_pred, H, S, r_diag, E_4[hs], _ROW_INLIER[mask_idx]
+                    x_pred, P_pred, H, S_4[hs], r_diag_4[hs], E_4[hs], _ROW_INLIER[mask_idx]
                 )
                 xs_act.append(x_hs)
                 Ps_act.append(P_hs)
@@ -1213,6 +1250,8 @@ class CoupledOUEKFTracker:
         # ------------------------------------------------------------------
         if self.cfg.adapt_r and (float(pi_post[cur_map_hs]) > 0.90):
             e_map = E_4[cur_map_hs]
+            S_map = S_4[cur_map_hs]
+            g9_map = g9[_PERM_G9[cur_map_hs]]
             hph_diag = np.einsum("ij,ij->i", HP, H)  # (27,)
             chi2_gate = float(self.cfg.online_r_block_chi2_gate)
             nu_terms: List[float] = []
@@ -1220,20 +1259,20 @@ class CoupledOUEKFTracker:
             # Hips (subtract 3 * hip_tilt_var, guarded by per-block chi2_3 gate S1)
             for h_i in (0, 1):
                 sl = slice(3 * h_i, 3 * h_i + 3)
-                g_val = float(g9[h_i])
+                g_val = float(g9_map[h_i])
                 if g_val > 1e-8:
                     e_blk = e_map[sl]
-                    d2_blk = float(e_blk @ np.linalg.solve(S[sl, sl], e_blk))
+                    d2_blk = float(e_blk @ np.linalg.solve(S_map[sl, sl], e_blk))
                     if d2_blk < chi2_gate:
                         e2 = float(e_blk @ e_blk)
                         tr_hph = float(np.sum(hph_diag[sl]))
                         nu_terms.append((e2 - tr_hph - 3.0 * self.hip_tilt_var) / (3.0 * g_val))
 
             # Upper-body centroid (guarded by per-block chi2_3 gate S1)
-            g_ub = float(g9[2])
+            g_ub = float(g9_map[2])
             if g_ub > 1e-8:
                 e_ub = e_map[6:9]
-                d2_ub = float(e_ub @ np.linalg.solve(S[6:9, 6:9], e_ub))
+                d2_ub = float(e_ub @ np.linalg.solve(S_map[6:9, 6:9], e_ub))
                 if d2_ub < chi2_gate:
                     e2 = float(e_ub @ e_ub)
                     tr_hph = float(np.sum(hph_diag[6:9]))
@@ -1242,7 +1281,7 @@ class CoupledOUEKFTracker:
             # Clean leg joints (beta_{k | map} < 0.1)
             for k in range(N_LEGS):
                 if float(beta_4x6[cur_map_hs, k]) < 0.10:
-                    g_val = float(g9[3 + k])
+                    g_val = float(g9_map[3 + k])
                     if g_val > 1e-8:
                         sl = MEAS_LEG_SLICES[k]
                         e2 = float(e_map[sl] @ e_map[sl])

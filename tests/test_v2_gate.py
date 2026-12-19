@@ -493,6 +493,30 @@ class TestV2GoNoGoGate(unittest.TestCase):
                 self.assertLess(abs(trk_s.r_hat - r_before) / max(r_before, 1e-12), 0.05)
         self.assertLessEqual(len(trk_s.buffer), trk_s.max_buffer_len)
 
+        # Asymmetric g(c) permutation exactness: swapping z_t AND g9 under fixed_hs=1 or HMM must match unswapped hs=0!
+        g9_asym = np.array([1.0, 3.0, 0.4, 1.0, 8.0, 1.2, 12.0, 1.5, 9.0], dtype=np.float64)
+        g9_asym_sw = np.array([1.0, 3.0, 0.4, 8.0, 1.0, 12.0, 1.2, 9.0, 1.5], dtype=np.float64)
+        cfg_as = CoupledEKFConfig(
+            fps=30.0, r_init=0.006 ** 2, adapt_r=True, hip_tilt_std=0.0,
+            use_hmm_outliers=True, use_bone_constraint=True, use_rollback=False,
+        )
+        t_a = CoupledOUEKFTracker(cfg_as, b_hip=0.10, L_ref=L_s)
+        t_b = CoupledOUEKFTracker(cfg_as, b_hip=0.10, L_ref=L_s)
+        t_a.reset(x_s[0], P0_s)
+        t_b.reset(x_s[0], P0_s)
+        z_noisy = z_s[1] + np.linspace(-0.004, 0.004, MEAS_DIM)
+        out_a = t_a.step(z_noisy, g_c_9=g9_asym, fixed_hs=0, predict_first=True)
+        out_b = t_b.step(z_noisy[_PERM_INDICES[1]], g_c_9=g9_asym_sw, fixed_hs=1, predict_first=True)
+        self.assertLess(float(np.max(np.abs(out_a["x_post"] - out_b["x_post"]))), 1e-12)
+        self.assertLess(float(np.max(np.abs(out_a["P_post"] - out_b["P_post"]))), 1e-12)
+        self.assertLess(abs(float(out_a["r_hat"]) - float(out_b["r_hat"])), 1e-15)
+        # Also verify full HMM selects map_hs=1 with asymmetric g9 when legs are swapped
+        t_c = CoupledOUEKFTracker(cfg_as, b_hip=0.10, L_ref=L_s)
+        t_c.reset(x_s[0], P0_s)
+        out_c = t_c.step(z_noisy[_PERM_INDICES[1]], g_c_9=g9_asym_sw, predict_first=True)
+        self.assertEqual(out_c["map_hs"], 1)
+        self.assertLess(float(np.max(np.abs(out_a["x_post"] - out_c["x_post"]))), 1e-6)
+
         # Progression axis well-defined at zero speed (equals pelvis lateral axis)
         for fps in FREQS:
             T_p = int(round(2.0 * fps))
